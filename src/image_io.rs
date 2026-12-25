@@ -322,6 +322,122 @@ pub enum LineToken {
     Glyph(Vec<f32>), // 32x32 normalized
 }
 
+/// Over-segment a single-line word image into candidate cut positions (for DP Viterbi decoding).
+/// Returns `(ly0, ly1, typ_h, cuts)` where `cuts` are sorted x-coordinates `[0 <= c0 < c1 < ... <= w]`.
+pub fn word_oversegment_cuts(img: &GrayImage) -> Option<(usize, usize, f32, Vec<usize>)> {
+    let w = img.width;
+    let h = img.height;
+    if w < 4 || h < 4 {
+        return None;
+    }
+
+    // Find vertical ink band [ly0, ly1)
+    let mut row_ink = vec![0.0f32; h];
+    for y in 0..h {
+        let mut s = 0.0f32;
+        for x in 0..w {
+            let v = img.pixels[y * w + x];
+            if v > 0.14 {
+                s += v;
+            }
+        }
+        row_ink[y] = s;
+    }
+    let max_r = row_ink.iter().copied().fold(0.0f32, f32::max);
+    if max_r < 0.5 {
+        return None;
+    }
+    let mut ly0 = 0usize;
+    while ly0 < h && row_ink[ly0] <= max_r * 0.05 {
+        ly0 += 1;
+    }
+    let mut ly1 = h;
+    while ly1 > ly0 + 1 && row_ink[ly1 - 1] <= max_r * 0.05 {
+        ly1 -= 1;
+    }
+    let lh = (ly1 - ly0).max(4);
+    let typ_h = lh as f32;
+
+    // Column ink profile within [ly0, ly1)
+    let mut col_ink = vec![0.0f32; w];
+    for x in 0..w {
+        let mut s = 0.0f32;
+        for y in ly0..ly1 {
+            s += img.pixels[y * w + x];
+        }
+        col_ink[x] = s;
+    }
+
+    // Collect cut points: start/end of ink + all local valleys spaced >= max(2, lh/6)
+    let min_step = (lh / 6).max(2);
+    let mut x_start = 0usize;
+    while x_start < w && col_ink[x_start] <= 0.25 {
+        x_start += 1;
+    }
+    let mut x_end = w;
+    while x_end > x_start + 1 && col_ink[x_end - 1] <= 0.25 {
+        x_end -= 1;
+    }
+    if x_end <= x_start + 1 {
+        return None;
+    }
+
+    let mut cuts = vec![x_start];
+    let mut x = x_start + min_step;
+    while x + min_step <= x_end {
+        // Find local minimum in [x - min_step/2, x + min_step/2]
+        let lo = x.saturating_sub(min_step / 2).max(cuts.last().copied().unwrap_or(0) + 2);
+        let hi = (x + min_step / 2 + 1).min(x_end);
+        if lo < hi {
+            let mut best_x = lo;
+            let mut best_v = col_ink[lo];
+            for xx in (lo + 1)..hi {
+                if col_ink[xx] < best_v {
+                    best_v = col_ink[xx];
+                    best_x = xx;
+                }
+            }
+            if best_x >= cuts.last().copied().unwrap_or(0) + min_step {
+                cuts.push(best_x);
+                x = best_x + min_step;
+                continue;
+            }
+        }
+        x += min_step;
+    }
+    if *cuts.last().unwrap() + 2 < x_end {
+        cuts.push(x_end);
+    } else if cuts.len() >= 2 {
+        *cuts.last_mut().unwrap() = x_end;
+    } else {
+        cuts.push(x_end);
+    }
+
+    Some((ly0, ly1, typ_h, cuts))
+}
+
+/// Crop `[x0..x1, ly0..ly1)` tightly vertically and normalize to 32x32.
+pub fn crop_span_32x32(img: &GrayImage, x0: usize, x1: usize, ly0: usize, ly1: usize) -> Option<Vec<f32>> {
+    let cw = x1.saturating_sub(x0);
+    let ch = ly1.saturating_sub(ly0);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let mut crop = vec![0.0f32; cw * ch];
+    let mut ink_sum = 0.0f32;
+    for y in 0..ch {
+        for x in 0..cw {
+            let v = img.pixels[(ly0 + y) * img.width + (x0 + x)];
+            crop[y * cw + x] = v;
+            ink_sum += v;
+        }
+    }
+    if ink_sum < 1.5 {
+        return None;
+    }
+    Some(normalize_glyph_32x32(&crop, cw, ch))
+}
+
 /// Segment a grayscale image into lines of `LineToken`s using 8-connected component analysis.
 pub fn segment_lines(img: &GrayImage) -> Vec<Vec<LineToken>> {
     let w = img.width;

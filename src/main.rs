@@ -1,5 +1,9 @@
-use ocr_weightspace::image_io::{normalize_glyph_32x32, segment_lines, GrayImage, LineToken};
+use ocr_weightspace::image_io::{
+    crop_span_32x32, normalize_glyph_32x32, segment_lines, word_oversegment_cuts, GrayImage,
+    LineToken,
+};
 use ocr_weightspace::model::OcrNet;
+use ocr_weightspace::tensor::softmax;
 use ocr_weightspace::weightspace::{build_weightspace_ocr_net, write_manifest};
 use std::env;
 use std::fs;
@@ -181,6 +185,81 @@ fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     dp[n][m]
+}
+
+fn decode_word_dp(net: &OcrNet, img: &GrayImage) -> String {
+    let Some((ly0, ly1, typ_h, cuts)) = word_oversegment_cuts(img) else {
+        return String::new();
+    };
+    let m = cuts.len();
+    if m < 2 {
+        return String::new();
+    }
+
+    let mut dp = vec![f32::NEG_INFINITY; m];
+    let mut back: Vec<(usize, Option<char>)> = vec![(0, None); m];
+    dp[0] = 0.0;
+
+    for j in 1..m {
+        for i in (0..j).rev() {
+            if j - i > 4 {
+                break;
+            }
+            if dp[i] == f32::NEG_INFINITY {
+                continue;
+            }
+            let x0 = cuts[i];
+            let x1 = cuts[j];
+            let cw = (x1 - x0) as f32;
+            if cw > typ_h * 1.45 {
+                break;
+            }
+            // Allow skipping pure blank gaps
+            let Some(patch) = crop_span_32x32(img, x0, x1, ly0, ly1) else {
+                let cand = dp[i] - 0.1;
+                if cand > dp[j] {
+                    dp[j] = cand;
+                    back[j] = (i, None);
+                }
+                continue;
+            };
+
+            let logits = net.forward_logits(&patch);
+            let probs = softmax(&logits);
+            // Best alphanumeric class
+            let mut best_ch = ' ';
+            let mut best_p = 0.0f32;
+            for (c_idx, &p) in probs.iter().enumerate() {
+                let ch = ocr_weightspace::class_to_char(c_idx);
+                if ch.is_ascii_alphanumeric() && p > best_p {
+                    best_p = p;
+                    best_ch = ch;
+                }
+            }
+
+            // PhotoOCR-style DP score: log P(char) + segment-count penalty (prefer whole chars over fragments)
+            let aspect = cw / typ_h.max(1.0);
+            let aspect_prior = if aspect < 0.18 || aspect > 1.35 { -1.2 } else { 0.0 };
+            let seg_penalty = -1.6;
+            let cand = dp[i] + best_p.max(1e-6).ln() + aspect_prior + seg_penalty;
+            if cand > dp[j] {
+                dp[j] = cand;
+                back[j] = (i, Some(best_ch));
+            }
+        }
+    }
+
+    let mut chars = Vec::new();
+    let mut cur = m - 1;
+    while cur > 0 {
+        let (prev, opt_ch) = back[cur];
+        if let Some(ch) = opt_ch {
+            chars.push(ch);
+        }
+        cur = prev;
+    }
+    chars.reverse();
+    chars.into_iter().collect()
 }
 
 fn run_iiit5k(net: &OcrNet, dir: &str, limit: usize) {

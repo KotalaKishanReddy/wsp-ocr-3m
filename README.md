@@ -15,24 +15,29 @@
 | `FC4` | `16,384 -> 220` + ReLU | 3,604,700 | **Bank A (95)**: 94-class Tikhonov/Ridge Gram-LDA ($\lambda=2.5$)<br>**Bank B (62)**: 62-class Heavy-Bold Negative-Shear Gram-LDA<br>**Bank C (62)**: 62-class Heavy-Bold Positive-Shear Gram-LDA |
 | `FC5` | `220 -> 95` | 20,995 | Calibrated 3-bank readout + Bayesian symbol log-priors |
 
-## Benchmarks (All with 0 Training Epochs)
+## Version History & Benchmark Scores (All with 0 Training Epochs)
 
-### 1. EMNIST Digits (40,000 official test images)
+### IIIT5K Scene-Text OCR Benchmark (3,000 real-world word images)
+
+| Version | Weight-Space & Pipeline Configuration | Word Acc (CI Alnum) | Word Acc (Exact CS) | 1 - CER (NED) |
+| :--- | :--- | :---: | :---: | :---: |
+| **v1 (Loop 1, 3.01M)** | Baseline (`lambda=0.65` Gram-LDA, global threshold) | 3.43% (103/3000) | 1.50% (45/3000) | 10.17% |
+| **v2 (Loop 2, 3.01M)** | Polarity + Otsu thresholding + recursive valley-split + `Conv1` noise-gating | 11.87% (356/3000) | 4.00% (120/3000) | 37.95% |
+| **v3 (Loop 3, 3.01M)** | Multi-thickness (`1.5..4.0px`) & bi-directional shear prototypes + edge-noise filter | 12.70% (381/3000) | 4.57% (137/3000) | 38.18% |
+| **v4 (Loop 4, 3.01M)** | 62-class alnum Gram-LDA + un-orthogonalized symbols (DC bias leak) | 3.43% (103/3000) | 1.50% (45/3000) | 19.85% |
+| **v5 (Loop 5, 3.01M)** | Unified 94-class `lambda=0.50` Gram-LDA + `-1.2` symbol log-prior | 12.60% (378/3000) | 4.50% (135/3000) | 38.03% |
+| **v6 (3.996M + 8-CCA)** | 3-Bank Gram-LDA (`lambda=2.5`) + 8-CCA + `typ_h * 1.40` valley split | 14.17% (425/3000) | 5.57% (167/3000) | 42.53% |
+| **v7 (3.996M + 2x Upscale)** | Added handwritten digit variants + min-max stretch + 2x small-crop upscale | 15.40% (462/3000) | **6.03%** (181/3000) | 43.13% |
+| **v8 (3.996M + Rot/Cond)** | Added `±9°` rotation & `0.72×` condensed analytical prototypes + side-bar filter | **15.43%** (463/3000) | 5.93% (178/3000) | **43.20%** |
+
+### EMNIST Digits (40,000 official test images, 0 Training Epochs)
 - **10-Class Digit Accuracy: `60.73%` (`24,290 / 40,000`)**
 - **95-Class Full-ASCII Accuracy: `31.17%` (`12,469 / 40,000`)**
 
-### 2. Multi-Font Printed Alphanumeric OCR (62 classes, 5 unseen system fonts)
-- **Overall: `71.6%` Top-1 (`222 / 310`) | `80.6%` Top-3 (`250 / 310`)**
-- `SourceCodePro-Bold.otf`: **90.3% Top-1** (96.8% Top-3)
-- `FiraSans-SemiBoldItalic.ttf`: **74.2% Top-1** (87.1% Top-3)
-- `NotoSerif-MediumItalic.ttf`: **67.7% Top-1** (72.6% Top-3)
-- `JetBrainsMonoNL-Medium.ttf`: **64.5% Top-1** (75.8% Top-3)
-- `zed-sans-bold.ttf`: **61.3% Top-1** (71.0% Top-3)
-
-### 3. IIIT5K Scene-Text OCR Benchmark (3,000 real-world word images)
-See [benchmark_log.md](benchmark_log.md) for the full progression:
-- **Loop 1 (Baseline)**: `3.43%` Word Acc | `10.17%` 1-CER
-- **Final (`3.996M` + 8-CCA)**: **`15.40%` Word Acc (`462 / 3,000`)** | **`43.13%` 1-CER**
+### Multi-Font Printed Alphanumeric OCR (62 classes, 5 unseen system fonts, 0 Training Epochs)
+- **v1 (`3.01M`):** `75.5%` Top-1 (`234 / 310`) | `86.8%` Top-3 (`269 / 310`) — `SourceCodePro-Bold`: `90.3%`
+- **v6 (`3.996M`, `lambda=0.65`):** `75.2%` Top-1 (`233 / 310`) | `82.3%` Top-3 (`255 / 310`) — `SourceCodePro-Bold`: **`96.8%` (`60 / 62`)**
+- **v7 (`3.996M`, `lambda=2.5`):** `71.6%` Top-1 (`222 / 310`) | `80.6%` Top-3 (`250 / 310`) — `SourceCodePro-Bold`: `90.3%`
 
 ## Quick Start
 
