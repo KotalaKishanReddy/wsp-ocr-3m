@@ -11,8 +11,13 @@ pub struct GrayImage {
 }
 
 impl GrayImage {
-    /// Load PGM natively or convert PNG/JPG/etc. via ImageMagick `convert`.
+    /// Load PGM natively or convert PNG/JPG/etc. via ImageMagick `magick`.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        Self::load_with_polarity(path, None)
+    }
+
+    /// Load image with optional forced polarity (`Some(true)` = invert, `Some(false)` = normal, `None` = auto).
+    pub fn load_with_polarity<P: AsRef<Path>>(path: P, force_invert: Option<bool>) -> Result<Self, String> {
         let p = path.as_ref();
         let ext = p
             .extension()
@@ -31,20 +36,24 @@ impl GrayImage {
                 .arg("8")
                 .arg("pgm:-")
                 .output()
-                .map_err(|e| format!("Failed to run ImageMagick convert: {e}"))?;
+                .map_err(|e| format!("Failed to run ImageMagick magick: {e}"))?;
             if !out.status.success() {
                 return Err(format!(
-                    "convert failed: {}",
+                    "magick failed: {}",
                     String::from_utf8_lossy(&out.stderr)
                 ));
             }
             out.stdout
         };
 
-        Self::from_pgm_bytes(&bytes)
+        Self::from_pgm_bytes_polarity(&bytes, force_invert)
     }
 
     pub fn from_pgm_bytes(data: &[u8]) -> Result<Self, String> {
+        Self::from_pgm_bytes_polarity(data, None)
+    }
+
+    pub fn from_pgm_bytes_polarity(data: &[u8], force_invert: Option<bool>) -> Result<Self, String> {
         let mut idx = 0usize;
         let next_token = |i: &mut usize| -> Option<String> {
             while *i < data.len() {
@@ -105,69 +114,116 @@ impl GrayImage {
             return Err(format!("Unsupported PGM magic: {magic}"));
         }
 
-        // Determine polarity: compare inner 50% vs outer border
-        let mut border_sum = 0.0f32;
-        let mut border_cnt = 0usize;
-        for x in 0..w {
-            border_sum += raw[x] + raw[(h - 1) * w + x];
-            border_cnt += 2;
+        // 1. Min-max contrast stretch [min..max] -> [0..1]
+        let min_v = raw.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let span = (max_v - min_v).max(1e-4);
+        for v in &mut raw {
+            *v = ((*v - min_v) / span).clamp(0.0, 1.0);
         }
-        for y in 0..h {
-            border_sum += raw[y * w] + raw[y * w + (w - 1)];
-            border_cnt += 2;
-        }
-        let bg = border_sum / (border_cnt.max(1) as f32);
 
-        let mut inner_sum = 0.0f32;
-        let mut inner_cnt = 0usize;
-        for y in (h / 4)..((3 * h / 4).max(h / 4 + 1)) {
-            for x in (w / 4)..((3 * w / 4).max(w / 4 + 1)) {
-                inner_sum += raw[y * w + x];
-                inner_cnt += 1;
+        // 2. 2x bilinear upscale if height < 48 so small scene crops have smooth strokes & valleys
+        let (mut w, mut h) = (w, h);
+        if h < 48 && w >= 2 && h >= 2 {
+            let nw = w * 2;
+            let nh = h * 2;
+            let mut up = vec![0.0f32; nw * nh];
+            for oy in 0..nh {
+                let sy = (oy as f32 + 0.5) * 0.5 - 0.5;
+                let y0 = sy.floor().clamp(0.0, (h - 1) as f32) as usize;
+                let y1 = (y0 + 1).min(h - 1);
+                let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+                for ox in 0..nw {
+                    let sx = (ox as f32 + 0.5) * 0.5 - 0.5;
+                    let x0 = sx.floor().clamp(0.0, (w - 1) as f32) as usize;
+                    let x1 = (x0 + 1).min(w - 1);
+                    let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+                    let v00 = raw[y0 * w + x0];
+                    let v10 = raw[y0 * w + x1];
+                    let v01 = raw[y1 * w + x0];
+                    let v11 = raw[y1 * w + x1];
+                    up[oy * nw + ox] = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                        + (v01 * (1.0 - fx) + v11 * fx) * fy;
+                }
             }
+            raw = up;
+            w = nw;
+            h = nh;
         }
-        let inner = inner_sum / (inner_cnt.max(1) as f32);
 
-        if bg > inner + 0.02 || ((bg - inner).abs() <= 0.02 && bg > 0.5) {
+        // 3. Polarity selection
+        let should_invert = match force_invert {
+            Some(inv) => inv,
+            None => {
+                let mut border_sum = 0.0f32;
+                let mut border_cnt = 0usize;
+                for x in 0..w {
+                    border_sum += raw[x] + raw[(h - 1) * w + x];
+                    border_cnt += 2;
+                }
+                for y in 0..h {
+                    border_sum += raw[y * w] + raw[y * w + (w - 1)];
+                    border_cnt += 2;
+                }
+                let bg = border_sum / (border_cnt.max(1) as f32);
+
+                let mut inner_sum = 0.0f32;
+                let mut inner_cnt = 0usize;
+                for y in (h / 4)..((3 * h / 4).max(h / 4 + 1)) {
+                    for x in (w / 4)..((3 * w / 4).max(w / 4 + 1)) {
+                        inner_sum += raw[y * w + x];
+                        inner_cnt += 1;
+                    }
+                }
+                let inner = inner_sum / (inner_cnt.max(1) as f32);
+                bg > inner + 0.02 || ((bg - inner).abs() <= 0.02 && bg > 0.5)
+            }
+        };
+
+        if should_invert {
             for v in &mut raw {
                 *v = 1.0 - *v;
             }
         }
 
         // Otsu's threshold on [0, 1] to suppress scene background clutter
-        let mut hist = [0usize; 256];
-        for &v in &raw {
-            let b = (v * 255.0).clamp(0.0, 255.0) as usize;
-            hist[b] += 1;
-        }
-        let total_px = raw.len() as f64;
-        let mut sum_all = 0.0f64;
-        for (i, &c) in hist.iter().enumerate() {
-            sum_all += (i as f64) * (c as f64);
-        }
-        let mut sum_b = 0.0f64;
-        let mut w_b = 0.0f64;
-        let mut max_var = -1.0f64;
-        let mut best_t = 128usize;
-        for (t, &c) in hist.iter().enumerate() {
-            w_b += c as f64;
-            if w_b == 0.0 {
-                continue;
+        let compute_otsu = |buf: &[f32]| -> f32 {
+            let mut hist = [0usize; 256];
+            for &v in buf {
+                let b = (v * 255.0).clamp(0.0, 255.0) as usize;
+                hist[b] += 1;
             }
-            let w_f = total_px - w_b;
-            if w_f == 0.0 {
-                break;
+            let total_px = buf.len() as f64;
+            let mut sum_all = 0.0f64;
+            for (i, &c) in hist.iter().enumerate() {
+                sum_all += (i as f64) * (c as f64);
             }
-            sum_b += (t as f64) * (c as f64);
-            let m_b = sum_b / w_b;
-            let m_f = (sum_all - sum_b) / w_f;
-            let var_between = w_b * w_f * (m_b - m_f) * (m_b - m_f);
-            if var_between > max_var {
-                max_var = var_between;
-                best_t = t;
+            let mut sum_b = 0.0f64;
+            let mut w_b = 0.0f64;
+            let mut max_var = -1.0f64;
+            let mut best_t = 128usize;
+            for (t, &c) in hist.iter().enumerate() {
+                w_b += c as f64;
+                if w_b == 0.0 {
+                    continue;
+                }
+                let w_f = total_px - w_b;
+                if w_f == 0.0 {
+                    break;
+                }
+                sum_b += (t as f64) * (c as f64);
+                let m_b = sum_b / w_b;
+                let m_f = (sum_all - sum_b) / w_f;
+                let var_between = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+                if var_between > max_var {
+                    max_var = var_between;
+                    best_t = t;
+                }
             }
-        }
-        let otsu = (best_t as f32 / 255.0).clamp(0.15, 0.85);
+            (best_t as f32 / 255.0).clamp(0.15, 0.85)
+        };
+
+        let otsu = compute_otsu(&raw);
         let denom = (1.0 - otsu).max(0.15);
         for v in &mut raw {
             *v = ((*v - otsu * 0.88).max(0.0) / denom).clamp(0.0, 1.0);
@@ -364,10 +420,11 @@ pub fn segment_lines(img: &GrayImage) -> Vec<Vec<LineToken>> {
                 }
                 let cw = c.x1 - c.x0 + 1;
                 let ch = c.y1 - c.y0 + 1;
-                // Filter tiny specks and full-image border frames
+                // Filter tiny specks, full-image border frames, and thin crop-edge vertical bars
                 let is_frame = cw > (w * 85 / 100) && ch > (lh * 85 / 100);
                 let is_edge_bar = (c.y0 == 0 || c.y1 + 1 == lh) && ch <= 2 && cw > w / 2;
-                if c.area >= 4 && !is_frame && !is_edge_bar {
+                let is_side_bar = (c.x0 <= 1 || c.x1 + 2 >= w) && cw <= 3 && ch > lh / 2;
+                if c.area >= 4 && !is_frame && !is_edge_bar && !is_side_bar {
                     comps.push(c);
                 }
             }

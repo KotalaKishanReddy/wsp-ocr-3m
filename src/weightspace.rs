@@ -1,4 +1,4 @@
-use crate::glyph_math::{glyph_variants, rasterize_prims};
+use crate::glyph_math::{glyph_variants, rasterize_prims, rasterize_prims_xf};
 use crate::model::OcrNet;
 use crate::{class_to_char, NUM_CLASSES};
 use std::f32::consts::PI;
@@ -490,17 +490,18 @@ fn program_fc4_and_fc5(net: &mut OcrNet) {
         let mut acc = vec![0.0f32; feat_dim];
         let mut count = 0.0f32;
         for v in &variants {
-            for &(stroke, shear) in &[
-                (1.5f32, 0.0f32),
-                (2.2f32, 0.0f32),
-                (3.0f32, 0.0f32),
-                (4.0f32, 0.0f32),
-                (2.4f32, 0.16f32),
-                (2.4f32, -0.10f32),
-                (3.2f32, 0.24f32),
-                (3.2f32, -0.20f32),
+            for &(stroke, shear, rot, sx) in &[
+                (1.5f32, 0.0f32, 0.0f32, 1.0f32),
+                (2.2f32, 0.0f32, 0.0f32, 1.0f32),
+                (3.0f32, 0.0f32, 0.0f32, 1.0f32),
+                (4.0f32, 0.0f32, 0.0f32, 1.0f32),
+                (2.4f32, 0.16f32, 0.0f32, 1.0f32),
+                (2.4f32, -0.10f32, 0.0f32, 1.0f32),
+                (2.6f32, 0.0f32, 9.0f32, 1.0f32),
+                (2.6f32, 0.0f32, -9.0f32, 1.0f32),
+                (2.6f32, 0.0f32, 0.0f32, 0.72f32),
             ] {
-                let img = rasterize_prims(v, stroke, shear);
+                let img = rasterize_prims_xf(v, stroke, shear, rot, sx);
                 let feat = net.forward_conv_features(&img);
                 for (i, &val) in feat.iter().enumerate() {
                     acc[i] += val;

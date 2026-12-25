@@ -27,6 +27,17 @@ fn dist_seg(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
 /// Rasterize a list of geometric primitives onto a 32x32 grayscale canvas [0.0, 1.0]
 /// using exact signed-distance anti-aliasing, then aspect-preserve normalize into 26x26 centered in 32x32.
 pub fn rasterize_prims(prims: &[Prim], stroke_px: f32, italic_shear: f32) -> Vec<f32> {
+    rasterize_prims_xf(prims, stroke_px, italic_shear, 0.0, 1.0)
+}
+
+/// Rasterize with optional rotation (degrees) and horizontal aspect scaling (`scale_x`).
+pub fn rasterize_prims_xf(
+    prims: &[Prim],
+    stroke_px: f32,
+    italic_shear: f32,
+    rot_deg: f32,
+    scale_x: f32,
+) -> Vec<f32> {
     if prims.is_empty() {
         return vec![0.0; IMG_SIZE * IMG_SIZE];
     }
@@ -71,14 +82,31 @@ pub fn rasterize_prims(prims: &[Prim], stroke_px: f32, italic_shear: f32) -> Vec
         }
     }
 
-    // Apply optional italic shear around y = 0.5
-    if italic_shear.abs() > 1e-5 {
+    // Apply optional italic shear, horizontal scale, and 2D rotation around (0.5, 0.5)
+    let rad = rot_deg * PI / 180.0;
+    let cr = rad.cos();
+    let sr = rad.sin();
+    let xf = |x: f32, y: f32| -> (f32, f32) {
+        let mut sx = 0.5 + (x - 0.5) * scale_x + italic_shear * (0.5 - y);
+        let mut sy = y;
+        if rot_deg.abs() > 1e-4 {
+            let dx = sx - 0.5;
+            let dy = sy - 0.5;
+            sx = 0.5 + dx * cr - dy * sr;
+            sy = 0.5 + dx * sr + dy * cr;
+        }
+        (sx, sy)
+    };
+    if italic_shear.abs() > 1e-5 || rot_deg.abs() > 1e-4 || (scale_x - 1.0).abs() > 1e-4 {
         for s in &mut segs {
-            s.0 += italic_shear * (0.5 - s.1);
-            s.2 += italic_shear * (0.5 - s.3);
+            let (x0, y0) = xf(s.0, s.1);
+            let (x1, y1) = xf(s.2, s.3);
+            *s = (x0, y0, x1, y1);
         }
         for d in &mut dots {
-            d.0 += italic_shear * (0.5 - d.1);
+            let (cx, cy) = xf(d.0, d.1);
+            d.0 = cx;
+            d.1 = cy;
         }
     }
 
