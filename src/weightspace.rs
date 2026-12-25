@@ -194,32 +194,34 @@ fn program_conv2(net: &mut OcrNet) {
     let c2 = &mut net.conv2;
     let mut oc = 0usize;
 
-    // 1. 32 Collinear Stroke-Continuity & Orthogonal-Inhibition Filters
+    // 1. 32 Collinear Stroke-Continuity & Quadrature Gabor-Energy Filters
     // For each of the 32 Gabor channels in Conv1:
-    // reinforce along its orientation theta, inhibit orthogonal (ori + 4) % 8.
+    // reinforce along its orientation theta, pair with quadrature phase (ic ^ 1),
+    // and inhibit orthogonal (ori + 4) % 8.
     for ic in 0..32 {
         let ori = ic / 4; // 0..8
         let theta = (ori as f32) * PI / 8.0;
         let ct = theta.cos();
         let st = theta.sin();
         let ortho_ic = ((ori + 4) % 8) * 4 + (ic % 4);
+        let quad_ic = ic ^ 1;
 
         for ky in 0..3 {
             for kx in 0..3 {
                 let y = ky as f32 - 1.0;
                 let x = kx as f32 - 1.0;
-                // Along-stroke distance (tangent is perpendicular to Gabor normal!)
                 let along = (-x * st + y * ct).abs();
                 let perp = (x * ct + y * st).abs();
                 let w = if ky == 1 && kx == 1 {
-                    0.85
+                    0.80
                 } else if along > 0.5 && perp < 0.7 {
-                    0.45
+                    0.42
                 } else {
                     0.05
                 };
                 c2.set_weight(oc, ic, ky, kx, w);
                 if ky == 1 && kx == 1 {
+                    c2.set_weight(oc, quad_ic, ky, kx, 0.35);
                     c2.set_weight(oc, ortho_ic, ky, kx, -0.45);
                 }
             }

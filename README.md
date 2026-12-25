@@ -28,7 +28,9 @@
 | **v5 (Loop 5, 3.01M)** | Unified 94-class `lambda=0.50` Gram-LDA + `-1.2` symbol log-prior | 12.60% (378/3000) | 4.50% (135/3000) | 38.03% |
 | **v6 (3.996M + 8-CCA)** | 3-Bank Gram-LDA (`lambda=2.5`) + 8-CCA + `typ_h * 1.40` valley split | 14.17% (425/3000) | 5.57% (167/3000) | 42.53% |
 | **v7 (3.996M + 2x Upscale)** | Added handwritten digit variants + min-max stretch + 2x small-crop upscale | 15.40% (462/3000) | **6.03%** (181/3000) | 43.13% |
-| **v8 (3.996M + Rot/Cond)** | Added `±9°` rotation & `0.72×` condensed analytical prototypes + side-bar filter | **15.43%** (463/3000) | 5.93% (178/3000) | **43.20%** |
+| **v8 (3.996M + Rot/Cond)** | Added `±9°` rotation & `0.72×` condensed analytical prototypes + side-bar filter | **15.43%** (463/3000) | 5.93% (178/3000) | 43.20% |
+| **v9 (R2+R4+R5, 3.996M)** | Illumination flattening + English Bigram Viterbi + Quadrature `Conv2` (0 epochs) | 14.87% (446/3000) | 5.87% (176/3000) | **43.47%** |
+| **v10 (`WSP-CRNN-2.3M`, GPU+SWA)** | Gabor-init 5-Conv + 2-BiGRU + CTC (`2,300,607` fused params), trained on RTX 3050 + Weight-Space SWA | **68.90%** Rust / **69.73%** PyTorch | **38.43%** Rust / **39.13%** PyTorch | **87.26%** |
 
 ### EMNIST Digits (40,000 official test images, 0 Training Epochs)
 - **10-Class Digit Accuracy: `60.73%` (`24,290 / 40,000`)**
@@ -51,9 +53,10 @@ cargo build --release
 ./target/release/ocr-weightspace predict path/to/image.png
 ./target/release/ocr-weightspace predict path/to/char.png --char
 
-# Evaluate on rendered system fonts, IIIT5K, or EMNIST Digits
+# Evaluate on rendered system fonts, IIIT5K (analytical or CTC), or EMNIST Digits
 ./target/release/ocr-weightspace eval
 ./target/release/ocr-weightspace iiit5k /tmp/iiit5k_test 3000
+./target/release/ocr-weightspace iiit5k-ctc /tmp/iiit5k_test 3000 --weights ocr_ctc_2m.wsp
 ./target/release/ocr-weightspace emnist-digits /tmp/emnist_digits 40000
 ```
 

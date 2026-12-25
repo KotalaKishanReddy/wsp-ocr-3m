@@ -1,9 +1,6 @@
-use ocr_weightspace::image_io::{
-    crop_span_32x32, normalize_glyph_32x32, segment_lines, word_oversegment_cuts, GrayImage,
-    LineToken,
-};
+use ocr_weightspace::ctc_net::CtcNet;
+use ocr_weightspace::image_io::{normalize_glyph_32x32, segment_lines, GrayImage, LineToken};
 use ocr_weightspace::model::OcrNet;
-use ocr_weightspace::tensor::softmax;
 use ocr_weightspace::weightspace::{build_weightspace_ocr_net, write_manifest};
 use std::env;
 use std::fs;
@@ -113,6 +110,17 @@ fn main() {
             let net = load_or_build(weights_path);
             run_emnist_digits(&net, dir, limit);
         }
+        "iiit5k-ctc" => {
+            let dir = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/iiit5k_test");
+            let limit: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3000);
+            let weights_path = args
+                .windows(2)
+                .find(|w| w[0] == "--weights")
+                .map(|w| w[1].as_str())
+                .unwrap_or("ocr_ctc_2m.wsp");
+            let net = CtcNet::load_weights(weights_path).expect("Failed to load CTC weights");
+            run_iiit5k_ctc(&net, dir, limit);
+        }
         _ => print_usage(),
     }
 }
@@ -187,79 +195,163 @@ fn edit_distance(a: &str, b: &str) -> usize {
     dp[n][m]
 }
 
-fn decode_word_dp(net: &OcrNet, img: &GrayImage) -> String {
-    let Some((ly0, ly1, typ_h, cuts)) = word_oversegment_cuts(img) else {
-        return String::new();
+/// Static English character bigram bonus (Mishra et al. BMVC 2012 / PhotoOCR prior, 0 image training).
+fn bigram_bonus(prev: char, cur: char) -> f32 {
+    let p = prev.to_ascii_uppercase();
+    let c = cur.to_ascii_uppercase();
+    // Case-consistency bonus (words in scene text rarely toggle case mid-word after char 0)
+    let case_bonus = if prev.is_ascii_alphabetic() && cur.is_ascii_alphabetic() {
+        if prev.is_ascii_uppercase() == cur.is_ascii_uppercase() {
+            0.25
+        } else if prev.is_ascii_uppercase() && cur.is_ascii_lowercase() {
+            0.05 // TitleCase transition
+        } else {
+            -0.35 // lower -> UPPER mid-word is rare
+        }
+    } else if prev.is_ascii_digit() && cur.is_ascii_digit() {
+        0.30 // digit-runs stay digits (fixes 17335 -> 1I115)
+    } else {
+        0.0
     };
-    let m = cuts.len();
-    if m < 2 {
-        return String::new();
-    }
 
-    let mut dp = vec![f32::NEG_INFINITY; m];
-    let mut back: Vec<(usize, Option<char>)> = vec![(0, None); m];
-    dp[0] = 0.0;
+    let pair = [p as u8, c as u8];
+    let ling = match &pair {
+        b"TH" | b"HE" | b"IN" | b"ER" | b"AN" | b"RE" | b"ON" | b"AT" | b"EN" | b"ND"
+        | b"TI" | b"ES" | b"OR" | b"TE" | b"OF" | b"ED" | b"IS" | b"IT" | b"AL" | b"AR"
+        | b"ST" | b"TO" | b"NT" | b"NG" | b"SE" | b"HA" | b"AS" | b"OU" | b"IO" | b"LE"
+        | b"VE" | b"CO" | b"ME" | b"DE" | b"HI" | b"RI" | b"RO" | b"IC" | b"NE" | b"EA"
+        | b"RA" | b"CE" | b"LI" | b"CH" | b"LL" | b"BE" | b"MA" | b"SI" | b"OM" | b"UR"
+        | b"PR" | b"PA" | b"LA" | b"CA" | b"TA" | b"SA" | b"WA" | b"BA" | b"UN" | b"OO" => 0.45,
+        b"QU" | b"SH" | b"PH" | b"WH" | b"CK" | b"NK" | b"EE" | b"SS" | b"TT" | b"FF" => 0.40,
+        _ => 0.0,
+    };
+    case_bonus + ling
+}
 
-    for j in 1..m {
-        for i in (0..j).rev() {
-            if j - i > 4 {
-                break;
+fn decode_cca_viterbi(net: &OcrNet, img: &GrayImage) -> String {
+    let lines = segment_lines(img);
+    let mut out = String::new();
+    for (li, line) in lines.iter().enumerate() {
+        if li > 0 {
+            out.push(' ');
+        }
+        // Collect top-5 candidates for each glyph in this line
+        let mut word_cands: Vec<Vec<(char, f32)>> = Vec::new();
+        let flush_word = |cands: &mut Vec<Vec<(char, f32)>>, dst: &mut String| {
+            if cands.is_empty() {
+                return;
             }
-            if dp[i] == f32::NEG_INFINITY {
-                continue;
+            let n = cands.len();
+            let mut dp = vec![vec![f32::NEG_INFINITY; 5]; n];
+            let mut back = vec![vec![0usize; 5]; n];
+            for k in 0..cands[0].len() {
+                dp[0][k] = cands[0][k].1.max(1e-6).ln();
             }
-            let x0 = cuts[i];
-            let x1 = cuts[j];
-            let cw = (x1 - x0) as f32;
-            if cw > typ_h * 1.45 {
-                break;
-            }
-            // Allow skipping pure blank gaps
-            let Some(patch) = crop_span_32x32(img, x0, x1, ly0, ly1) else {
-                let cand = dp[i] - 0.1;
-                if cand > dp[j] {
-                    dp[j] = cand;
-                    back[j] = (i, None);
+            for t in 1..n {
+                for k in 0..cands[t].len() {
+                    let (cur_ch, cur_p) = cands[t][k];
+                    let emit = cur_p.max(1e-6).ln();
+                    for pk in 0..cands[t - 1].len() {
+                        let prev_ch = cands[t - 1][pk].0;
+                        let score = dp[t - 1][pk] + emit + bigram_bonus(prev_ch, cur_ch);
+                        if score > dp[t][k] {
+                            dp[t][k] = score;
+                            back[t][k] = pk;
+                        }
+                    }
                 }
-                continue;
-            };
-
-            let logits = net.forward_logits(&patch);
-            let probs = softmax(&logits);
-            // Best alphanumeric class
-            let mut best_ch = ' ';
-            let mut best_p = 0.0f32;
-            for (c_idx, &p) in probs.iter().enumerate() {
-                let ch = ocr_weightspace::class_to_char(c_idx);
-                if ch.is_ascii_alphanumeric() && p > best_p {
-                    best_p = p;
-                    best_ch = ch;
+            }
+            let mut best_k = 0usize;
+            for k in 1..cands[n - 1].len() {
+                if dp[n - 1][k] > dp[n - 1][best_k] {
+                    best_k = k;
                 }
             }
+            let mut rev = Vec::with_capacity(n);
+            let mut cur_k = best_k;
+            for t in (0..n).rev() {
+                rev.push(cands[t][cur_k].0);
+                cur_k = back[t][cur_k];
+            }
+            rev.reverse();
+            for ch in rev {
+                dst.push(ch);
+            }
+            cands.clear();
+        };
 
-            // PhotoOCR-style DP score: log P(char) + segment-count penalty (prefer whole chars over fragments)
-            let aspect = cw / typ_h.max(1.0);
-            let aspect_prior = if aspect < 0.18 || aspect > 1.35 { -1.2 } else { 0.0 };
-            let seg_penalty = -1.6;
-            let cand = dp[i] + best_p.max(1e-6).ln() + aspect_prior + seg_penalty;
-            if cand > dp[j] {
-                dp[j] = cand;
-                back[j] = (i, Some(best_ch));
+        for tok in line {
+            match tok {
+                LineToken::Space => {
+                    flush_word(&mut word_cands, &mut out);
+                    out.push(' ');
+                }
+                LineToken::Glyph(g) => {
+                    word_cands.push(net.predict_topk(g, 5));
+                }
             }
         }
+        flush_word(&mut word_cands, &mut out);
     }
+    out
+}
 
-    let mut chars = Vec::new();
-    let mut cur = m - 1;
-    while cur > 0 {
-        let (prev, opt_ch) = back[cur];
-        if let Some(ch) = opt_ch {
-            chars.push(ch);
+fn run_iiit5k_ctc(net: &CtcNet, dir: &str, limit: usize) {
+    let labels_path = Path::new(dir).join("labels.tsv");
+    let content = fs::read_to_string(&labels_path).expect("Failed to read labels.tsv");
+    let entries: Vec<(String, String)> = content
+        .lines()
+        .take(limit)
+        .filter_map(|line| {
+            let mut parts = line.splitn(2, '\t');
+            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+        })
+        .collect();
+
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let chunk_size = (entries.len() + n_threads - 1) / n_threads;
+    let results: Vec<(usize, usize, usize, f64, Vec<String>)> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in entries.chunks(chunk_size.max(1)) {
+            handles.push(s.spawn(move || {
+                let mut total = 0usize;
+                let mut ci = 0usize;
+                let mut cs = 0usize;
+                let mut ned = 0.0f64;
+                let mut smps = Vec::new();
+                for (fname, gt) in chunk {
+                    let Ok(img) = GrayImage::load_32x128_raw(Path::new(dir).join(fname)) else {
+                        continue;
+                    };
+                    let pred = net.predict_word(&img);
+                    let gt_n = norm_alnum_lower(gt);
+                    let pr_n = norm_alnum_lower(&pred);
+                    total += 1;
+                    if gt_n == pr_n { ci += 1; }
+                    if gt.trim() == pred.trim() { cs += 1; }
+                    let max_len = gt_n.len().max(pr_n.len()).max(1);
+                    ned += 1.0 - (edit_distance(&gt_n, &pr_n) as f64 / max_len as f64);
+                    if smps.len() < 3 {
+                        smps.push(format!("  [{fname}] GT='{gt}' | PRED='{pred}'"));
+                    }
+                }
+                (total, ci, cs, ned, smps)
+            }));
         }
-        cur = prev;
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let (mut total, mut ci, mut cs, mut ned) = (0usize, 0usize, 0usize, 0.0f64);
+    let mut smps = Vec::new();
+    for (t, c1, c2, n, s) in results {
+        total += t; ci += c1; cs += c2; ned += n;
+        for x in s { if smps.len() < 15 { smps.push(x); } }
     }
-    chars.reverse();
-    chars.into_iter().collect()
+    println!("=== IIIT5K CTC Benchmark ({total} images, pure Rust inference) ===");
+    println!("Word Accuracy (case-insensitive alnum): {}/{} ({:.2}%)", ci, total, 100.0 * ci as f64 / total.max(1) as f64);
+    println!("Word Accuracy (case-sensitive):         {}/{} ({:.2}%)", cs, total, 100.0 * cs as f64 / total.max(1) as f64);
+    println!("Normalized Edit Distance (1 - CER):     {:.2}%", 100.0 * ned / total.max(1) as f64);
+    for s in smps { println!("{s}"); }
 }
 
 fn run_iiit5k(net: &OcrNet, dir: &str, limit: usize) {
@@ -294,19 +386,7 @@ fn run_iiit5k(net: &OcrNet, dir: &str, limit: usize) {
                     let Ok(img) = GrayImage::load(&img_path) else {
                         continue;
                     };
-                    let lines = segment_lines(&img);
-                    let mut pred = String::new();
-                    for (li, l) in lines.iter().enumerate() {
-                        if li > 0 {
-                            pred.push(' ');
-                        }
-                        for tok in l {
-                            match tok {
-                                LineToken::Space => pred.push(' '),
-                                LineToken::Glyph(g) => pred.push(net.predict_topk(g, 1)[0].0),
-                            }
-                        }
-                    }
+                    let pred = decode_cca_viterbi(net, &img);
 
                     let gt_norm = norm_alnum_lower(gt);
                     let pred_norm = norm_alnum_lower(&pred);

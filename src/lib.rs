@@ -1,3 +1,4 @@
+pub mod ctc_net;
 pub mod glyph_math;
 pub mod image_io;
 pub mod model;
