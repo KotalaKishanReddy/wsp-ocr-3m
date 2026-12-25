@@ -1,6 +1,6 @@
 use crate::glyph_math::{glyph_variants, rasterize_prims};
 use crate::model::OcrNet;
-use crate::{char_to_class, class_to_char, NUM_CLASSES};
+use crate::{class_to_char, NUM_CLASSES};
 use std::f32::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -394,74 +394,14 @@ fn program_conv3(net: &mut OcrNet) {
     debug_assert_eq!(oc, 256);
 }
 
-/// Layer 4 (16,384 -> 160) & Layer 5 (160 -> 95)
-///
-/// - FC4[0..95] (Bank A): Whitened & L2-normalized multi-style analytical glyph prototypes
-///   in the 16,384-D Conv1-3 feature space (zero training, pure mathematical geometry).
-/// - FC4[95..160] (Bank B): 65 analytical topological & confusion-pair discriminator neurons
-///   (measuring specific spatial zones & feature channels in the 256x8x8 tensor).
-/// - FC5 (160 -> 95): Identity-scaled prototype readout + analytical confusion-pair margin matrix.
-fn program_fc4_and_fc5(net: &mut OcrNet) {
-    let feat_dim = 256 * 8 * 8; // 16,384
-    let mut protos = vec![vec![0.0f32; feat_dim]; NUM_CLASSES];
-
-    // 1. Synthesize multi-style analytical prototypes for each of the 95 ASCII classes
-    for c_idx in 0..NUM_CLASSES {
-        let ch = class_to_char(c_idx);
-        let variants = glyph_variants(ch);
-        if ch == ' ' {
-            // Space has near-zero feature vector
-            continue;
-        }
-
-        let mut acc = vec![0.0f32; feat_dim];
-        let mut count = 0.0f32;
-
-        // Combine analytical stroke widths (thin, regular, bold, heavy) and upright/italic
-        for v in &variants {
-            for &(stroke, shear) in &[
-                (1.5f32, 0.0f32),
-                (2.2f32, 0.0f32),
-                (3.0f32, 0.0f32),
-                (4.0f32, 0.0f32),
-                (2.4f32, 0.16f32),
-                (2.4f32, -0.10f32),
-            ] {
-                let img = rasterize_prims(v, stroke, shear);
-                let feat = net.forward_conv_features(&img);
-                for (i, &val) in feat.iter().enumerate() {
-                    acc[i] += val;
-                }
-                count += 1.0;
-            }
-        }
-        if count > 0.0 {
-            for val in &mut acc {
-                *val /= count;
-            }
-        }
-        protos[c_idx] = acc;
-    }
-
-    // 2. Normalize each non-space prototype to unit L2 norm
-    for c_idx in 1..NUM_CLASSES {
-        let p = &mut protos[c_idx];
-        let norm2: f32 = p.iter().map(|&v| v * v).sum();
-        let norm = norm2.sqrt().max(1e-6);
-        for v in p.iter_mut() {
-            *v /= norm;
-        }
-    }
-
-    // 3. Closed-Form Analytical Gram-Matrix Orthogonalization (Tikhonov / Ridge LDA)
-    //    across ALL 94 non-space classes in the same subspace (so no class has uncalibrated DC bias).
-    let n = NUM_CLASSES - 1; // 94
-    let lambda = 0.50f64;
+/// Solve (P * P^T + lambda * I) * A = I via Gauss-Jordan and return normalized rows A * P.
+fn solve_gram_lda(protos: &[Vec<f32>], indices: &[usize], feat_dim: usize, lambda: f64) -> Vec<Vec<f32>> {
+    let n = indices.len();
     let mut gram = vec![0.0f64; n * n];
     for i in 0..n {
         for j in i..n {
-            let pi = &protos[i + 1];
-            let pj = &protos[j + 1];
+            let pi = &protos[indices[i]];
+            let pj = &protos[indices[j]];
             let mut dot = 0.0f64;
             for k in 0..feat_dim {
                 dot += (pi[k] as f64) * (pj[k] as f64);
@@ -474,7 +414,6 @@ fn program_fc4_and_fc5(net: &mut OcrNet) {
         }
     }
 
-    // Invert symmetric positive-definite 94x94 Gram matrix via Gauss-Jordan elimination
     let mut aug = vec![0.0f64; n * 2 * n];
     for i in 0..n {
         for j in 0..n {
@@ -513,18 +452,77 @@ fn program_fc4_and_fc5(net: &mut OcrNet) {
         }
     }
 
-    // Compute mean feature vector across non-space prototypes for Bank B centering
-    let mut mean_feat = vec![0.0f32; feat_dim];
-    for c_idx in 1..NUM_CLASSES {
-        for k in 0..feat_dim {
-            mean_feat[k] += protos[c_idx][k];
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut w_row = vec![0.0f32; feat_dim];
+        for j in 0..n {
+            let alpha = aug[i * (2 * n) + n + j] as f32;
+            let pj = &protos[indices[j]];
+            for k in 0..feat_dim {
+                w_row[k] += alpha * pj[k];
+            }
         }
+        let norm = w_row.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
+        for v in &mut w_row {
+            *v /= norm;
+        }
+        out.push(w_row);
     }
-    for v in &mut mean_feat {
-        *v /= n as f32;
+    out
+}
+
+/// Layer 4 (16,384 -> 220) & Layer 5 (220 -> 95)
+/// - Bank A (0..95):   94-class unified Gram-LDA (multi-thickness/shear) + Space neuron
+/// - Bank B (95..157): 62-class alphanumeric Gram-LDA (Heavy-Bold block style)
+/// - Bank C (157..219): 62-class alphanumeric Gram-LDA (Italic/Slanted style)
+fn program_fc4_and_fc5(net: &mut OcrNet) {
+    let feat_dim = 256 * 8 * 8; // 16,384
+    let cols = 220usize;
+    let mut protos_a = vec![vec![0.0f32; feat_dim]; NUM_CLASSES];
+
+    // 1. Synthesize multi-style analytical prototypes for Bank A (all 95 classes)
+    for c_idx in 0..NUM_CLASSES {
+        let ch = class_to_char(c_idx);
+        let variants = glyph_variants(ch);
+        if ch == ' ' {
+            continue;
+        }
+        let mut acc = vec![0.0f32; feat_dim];
+        let mut count = 0.0f32;
+        for v in &variants {
+            for &(stroke, shear) in &[
+                (1.5f32, 0.0f32),
+                (2.2f32, 0.0f32),
+                (3.0f32, 0.0f32),
+                (4.0f32, 0.0f32),
+                (2.4f32, 0.16f32),
+                (2.4f32, -0.10f32),
+                (3.2f32, 0.24f32),
+                (3.2f32, -0.20f32),
+            ] {
+                let img = rasterize_prims(v, stroke, shear);
+                let feat = net.forward_conv_features(&img);
+                for (i, &val) in feat.iter().enumerate() {
+                    acc[i] += val;
+                }
+                count += 1.0;
+            }
+        }
+        if count > 0.0 {
+            for val in &mut acc {
+                *val /= count;
+            }
+        }
+        let norm = acc.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
+        for v in &mut acc {
+            *v /= norm;
+        }
+        protos_a[c_idx] = acc;
     }
 
-    // Populate FC4 Bank A (neurons 0..95) + FC5 Bayesian symbol log-priors
+    let all_nonspace: Vec<usize> = (1..NUM_CLASSES).collect();
+    let w_a = solve_gram_lda(&protos_a, &all_nonspace, feat_dim, 2.5);
+
     for c_idx in 0..NUM_CLASSES {
         let row_offset = c_idx * feat_dim;
         if c_idx == 0 {
@@ -532,62 +530,69 @@ fn program_fc4_and_fc5(net: &mut OcrNet) {
                 net.fc4.weight[row_offset + i] = -0.02;
             }
             net.fc4.bias[c_idx] = 1.0;
-            net.fc5.weight[c_idx * 160 + c_idx] = 16.0;
+            net.fc5.weight[c_idx * cols + c_idx] = 14.0;
         } else {
-            let i = c_idx - 1;
-            let mut w_row = vec![0.0f32; feat_dim];
-            for j in 0..n {
-                let alpha = aug[i * (2 * n) + n + j] as f32;
-                let pj = &protos[j + 1];
-                for k in 0..feat_dim {
-                    w_row[k] += alpha * pj[k];
-                }
-            }
-            let norm = w_row.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
-            for k in 0..feat_dim {
-                net.fc4.weight[row_offset + k] = w_row[k] / norm;
-            }
+            net.fc4.weight[row_offset..row_offset + feat_dim].copy_from_slice(&w_a[c_idx - 1]);
             net.fc4.bias[c_idx] = 0.0;
-            net.fc5.weight[c_idx * 160 + c_idx] = 16.0;
-            let ch = class_to_char(c_idx);
-            if !ch.is_ascii_alphanumeric() {
-                // Gentle Bayesian log-prior against rare ASCII symbols stealing noisy edges
+            net.fc5.weight[c_idx * cols + c_idx] = 14.0;
+            if !class_to_char(c_idx).is_ascii_alphanumeric() {
                 net.fc5.bias[c_idx] = -1.2;
             }
         }
     }
 
-    // 4. Populate FC4 Bank B (neurons 95..160):
-    //    64 Italic / Bold-Alternate Analytical Prototypes (1 per class for 0-9, A-Z, a-z, !, ?)
-    //    with uniform +4.0 readout in FC5 (zero class imbalance).
-    let bank_b_chars: Vec<char> = ('0'..='9')
-        .chain('A'..='Z')
-        .chain('a'..='z')
-        .chain(['!', '?'])
+    // 2. Bank B (95..157): 62-class Alphanumeric Heavy-Bold Gram-LDA
+    //    Bank C (157..219): 62-class Alphanumeric Italic/Slanted Gram-LDA
+    let alnum_indices: Vec<usize> = (1..NUM_CLASSES)
+        .filter(|&idx| class_to_char(idx).is_ascii_alphanumeric())
         .collect();
-    debug_assert_eq!(bank_b_chars.len(), 64);
+    let mut protos_b = vec![vec![0.0f32; feat_dim]; NUM_CLASSES];
+    let mut protos_c = vec![vec![0.0f32; feat_dim]; NUM_CLASSES];
 
-    for (b_idx, &ch) in bank_b_chars.iter().enumerate() {
-        let Some(c_idx) = char_to_class(ch) else { continue };
+    for &c_idx in &alnum_indices {
+        let ch = class_to_char(c_idx);
         let variants = glyph_variants(ch);
-        let prims = variants.last().unwrap_or(&variants[0]);
-        let img = rasterize_prims(prims, 2.7, 0.20);
-        let mut feat = net.forward_conv_features(&img);
-        let norm_raw = feat.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
-        for (k, v) in feat.iter_mut().enumerate() {
-            *v = (*v / norm_raw) - 0.85 * mean_feat[k];
+        let mut acc_b = vec![0.0f32; feat_dim];
+        let mut acc_c = vec![0.0f32; feat_dim];
+        for v in &variants {
+            let img_b = rasterize_prims(v, 4.2, -0.22);
+            let feat_b = net.forward_conv_features(&img_b);
+            for (k, &val) in feat_b.iter().enumerate() {
+                acc_b[k] += val;
+            }
+            let img_c = rasterize_prims(v, 3.8, 0.25);
+            let feat_c = net.forward_conv_features(&img_c);
+            for (k, &val) in feat_c.iter().enumerate() {
+                acc_c[k] += val;
+            }
         }
-        let norm = feat.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
-        for v in &mut feat {
-            *v /= norm;
+        let nb = acc_b.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
+        for v in &mut acc_b {
+            *v /= nb;
         }
-        let n_idx = 95 + b_idx;
-        let row_offset = n_idx * feat_dim;
-        net.fc4.weight[row_offset..row_offset + feat_dim].copy_from_slice(&feat);
-        net.fc4.bias[n_idx] = 0.0;
-        net.fc5.weight[c_idx * 160 + n_idx] = 4.0;
+        let nc = acc_c.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
+        for v in &mut acc_c {
+            *v /= nc;
+        }
+        protos_b[c_idx] = acc_b;
+        protos_c[c_idx] = acc_c;
     }
-    net.fc4.bias[159] = 0.0;
+
+    let w_b = solve_gram_lda(&protos_b, &alnum_indices, feat_dim, 2.5);
+    let w_c = solve_gram_lda(&protos_c, &alnum_indices, feat_dim, 2.5);
+
+    for (i, &c_idx) in alnum_indices.iter().enumerate() {
+        let nb_idx = 95 + i;
+        net.fc4.weight[nb_idx * feat_dim..(nb_idx + 1) * feat_dim].copy_from_slice(&w_b[i]);
+        net.fc4.bias[nb_idx] = 0.0;
+        net.fc5.weight[c_idx * cols + nb_idx] = 6.0;
+
+        let nc_idx = 157 + i;
+        net.fc4.weight[nc_idx * feat_dim..(nc_idx + 1) * feat_dim].copy_from_slice(&w_c[i]);
+        net.fc4.bias[nc_idx] = 0.0;
+        net.fc5.weight[c_idx * cols + nc_idx] = 6.0;
+    }
+    net.fc4.bias[219] = 0.0;
 }
 
 /// Write a human-readable mathematical manifest of the weight-space model.

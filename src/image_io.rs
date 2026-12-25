@@ -128,8 +128,7 @@ impl GrayImage {
         }
         let inner = inner_sum / (inner_cnt.max(1) as f32);
 
-        // If background is brighter than foreground (or bg > 0.5 when uniform), invert so ink is bright
-        if bg > inner + 0.02 || ( (bg - inner).abs() <= 0.02 && bg > 0.5 ) {
+        if bg > inner + 0.02 || ((bg - inner).abs() <= 0.02 && bg > 0.5) {
             for v in &mut raw {
                 *v = 1.0 - *v;
             }
@@ -171,7 +170,7 @@ impl GrayImage {
         let otsu = (best_t as f32 / 255.0).clamp(0.15, 0.85);
         let denom = (1.0 - otsu).max(0.15);
         for v in &mut raw {
-            *v = ((*v - otsu * 0.85).max(0.0) / denom).clamp(0.0, 1.0);
+            *v = ((*v - otsu * 0.88).max(0.0) / denom).clamp(0.0, 1.0);
         }
 
         Ok(Self {
@@ -267,18 +266,22 @@ pub enum LineToken {
     Glyph(Vec<f32>), // 32x32 normalized
 }
 
-/// Segment a multi-line grayscale image into lines of `LineToken`s.
+/// Segment a grayscale image into lines of `LineToken`s using 8-connected component analysis.
 pub fn segment_lines(img: &GrayImage) -> Vec<Vec<LineToken>> {
     let w = img.width;
     let h = img.height;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
 
     // 1. Horizontal projection to find text lines
     let mut row_ink = vec![0.0f32; h];
     for y in 0..h {
         let mut s = 0.0f32;
         for x in 0..w {
-            if img.pixels[y * w + x] > 0.12 {
-                s += img.pixels[y * w + x];
+            let v = img.pixels[y * w + x];
+            if v > 0.14 {
+                s += v;
             }
         }
         row_ink[y] = s;
@@ -288,10 +291,10 @@ pub fn segment_lines(img: &GrayImage) -> Vec<Vec<LineToken>> {
     let mut in_line = false;
     let mut start_y = 0usize;
     for y in 0..h {
-        if row_ink[y] > 0.5 && !in_line {
+        if row_ink[y] > 0.4 && !in_line {
             in_line = true;
             start_y = y;
-        } else if row_ink[y] <= 0.5 && in_line {
+        } else if row_ink[y] <= 0.4 && in_line {
             in_line = false;
             if y - start_y >= 4 {
                 lines_y.push((start_y, y));
@@ -302,99 +305,190 @@ pub fn segment_lines(img: &GrayImage) -> Vec<Vec<LineToken>> {
         lines_y.push((start_y, h));
     }
 
+    #[derive(Clone, Copy)]
+    struct Comp {
+        x0: usize,
+        x1: usize, // inclusive
+        y0: usize,
+        y1: usize, // inclusive
+        area: usize,
+    }
+
     let mut result = Vec::new();
     for (ly0, ly1) in lines_y {
         let lh = ly1 - ly0;
-        // 2. Vertical projection within line [ly0, ly1)
-        let mut col_ink = vec![0.0f32; w];
-        for x in 0..w {
-            let mut s = 0.0f32;
-            for y in ly0..ly1 {
-                if img.pixels[y * w + x] > 0.12 {
-                    s += img.pixels[y * w + x];
-                }
-            }
-            col_ink[x] = s;
-        }
+        let mut visited = vec![false; lh * w];
+        let mut comps: Vec<Comp> = Vec::new();
+        let mut queue: Vec<(usize, usize)> = Vec::new();
 
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        let mut in_ch = false;
-        let mut start_x = 0usize;
-        let col_thresh = (lh as f32 * 0.04).max(0.25);
-        for x in 0..w {
-            if col_ink[x] > col_thresh && !in_ch {
-                in_ch = true;
-                start_x = x;
-            } else if col_ink[x] <= col_thresh && in_ch {
-                in_ch = false;
-                if x - start_x >= 1 {
-                    spans.push((start_x, x));
-                }
-            }
-        }
-        if in_ch && w - start_x >= 1 {
-            spans.push((start_x, w));
-        }
-
-        // Recursively split overly wide merged spans (cw > 1.35 * lh) at their deepest vertical valley
-        let mut split_spans: Vec<(usize, usize)> = Vec::new();
-        let mut stack: Vec<(usize, usize)> = spans.into_iter().rev().collect();
-        while let Some((a, b)) = stack.pop() {
-            let cw = b - a;
-            if cw as f32 > lh as f32 * 1.35 && cw >= 6 {
-                let margin = (cw / 5).max(2);
-                let mut best_x = a + cw / 2;
-                let mut best_v = f32::INFINITY;
-                for x in (a + margin)..(b - margin) {
-                    if col_ink[x] < best_v {
-                        best_v = col_ink[x];
-                        best_x = x;
-                    }
-                }
-                if best_x > a + 1 && b > best_x + 1 {
-                    stack.push((best_x, b));
-                    stack.push((a, best_x));
+        for y in 0..lh {
+            for x in 0..w {
+                if visited[y * w + x] || img.pixels[(ly0 + y) * w + x] <= 0.14 {
                     continue;
                 }
-            }
-            split_spans.push((a, b));
-        }
-        // Filter out tiny border noise spans (e.g. < 5% of line height in total ink)
-        let min_span_ink = (lh as f32 * 0.12).max(1.0);
-        let spans: Vec<(usize, usize)> = split_spans
-            .into_iter()
-            .filter(|&(a, b)| {
-                let ink: f32 = (a..b).map(|x| col_ink[x]).sum();
-                ink >= min_span_ink
-            })
-            .collect();
+                visited[y * w + x] = true;
+                queue.clear();
+                queue.push((y, x));
+                let mut head = 0usize;
+                let mut c = Comp {
+                    x0: x,
+                    x1: x,
+                    y0: y,
+                    y1: y,
+                    area: 0,
+                };
+                while head < queue.len() {
+                    let (cy, cx) = queue[head];
+                    head += 1;
+                    c.area += 1;
+                    if cx < c.x0 { c.x0 = cx; }
+                    if cx > c.x1 { c.x1 = cx; }
+                    if cy < c.y0 { c.y0 = cy; }
+                    if cy > c.y1 { c.y1 = cy; }
 
-        if spans.is_empty() {
+                    for dy in -1isize..=1 {
+                        let ny = cy as isize + dy;
+                        if ny < 0 || ny >= lh as isize { continue; }
+                        let nyu = ny as usize;
+                        for dx in -1isize..=1 {
+                            if dy == 0 && dx == 0 { continue; }
+                            let nx = cx as isize + dx;
+                            if nx < 0 || nx >= w as isize { continue; }
+                            let nxu = nx as usize;
+                            if !visited[nyu * w + nxu] && img.pixels[(ly0 + nyu) * w + nxu] > 0.14 {
+                                visited[nyu * w + nxu] = true;
+                                queue.push((nyu, nxu));
+                            }
+                        }
+                    }
+                }
+                let cw = c.x1 - c.x0 + 1;
+                let ch = c.y1 - c.y0 + 1;
+                // Filter tiny specks and full-image border frames
+                let is_frame = cw > (w * 85 / 100) && ch > (lh * 85 / 100);
+                let is_edge_bar = (c.y0 == 0 || c.y1 + 1 == lh) && ch <= 2 && cw > w / 2;
+                if c.area >= 4 && !is_frame && !is_edge_bar {
+                    comps.push(c);
+                }
+            }
+        }
+
+        if comps.is_empty() {
             continue;
         }
 
-        // Estimate space threshold from median character width & line height
-        let mut widths: Vec<usize> = spans.iter().map(|&(a, b)| b - a).collect();
+        // Estimate typical character height (70th percentile of component heights)
+        let mut heights: Vec<usize> = comps.iter().map(|c| c.y1 - c.y0 + 1).collect();
+        heights.sort_unstable();
+        let typ_h = heights[(heights.len() * 70 / 100).min(heights.len() - 1)].max(4) as f32;
+
+        // Filter out tiny background texture specks (< 32% of typical char height in both dims)
+        comps.retain(|c| {
+            let cw = (c.x1 - c.x0 + 1) as f32;
+            let ch = (c.y1 - c.y0 + 1) as f32;
+            (ch >= typ_h * 0.32 || cw >= typ_h * 0.35) && (c.area as f32) >= (typ_h * 0.35).max(6.0)
+        });
+        if comps.is_empty() {
+            continue;
+        }
+
+        // Find dominant vertical center band from tall components, drop outlier top/bottom clutter
+        let mut centers_y: Vec<f32> = comps
+            .iter()
+            .filter(|c| (c.y1 - c.y0 + 1) as f32 >= typ_h * 0.5)
+            .map(|c| 0.5 * (c.y0 + c.y1) as f32)
+            .collect();
+        if !centers_y.is_empty() {
+            centers_y.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_cy = centers_y[centers_y.len() / 2];
+            comps.retain(|c| {
+                let cy = 0.5 * (c.y0 + c.y1) as f32;
+                (cy - med_cy).abs() <= typ_h * 0.65
+            });
+        }
+        if comps.is_empty() {
+            continue;
+        }
+
+        // Sort left-to-right and merge vertically stacked parts (e.g. dot of i/j)
+        comps.sort_by_key(|c| (c.x0, c.y0));
+        let mut merged: Vec<Comp> = Vec::new();
+        for c in comps {
+            if let Some(prev) = merged.last_mut() {
+                let ov_x0 = prev.x0.max(c.x0);
+                let ov_x1 = prev.x1.min(c.x1);
+                if ov_x1 >= ov_x0 {
+                    let ov = (ov_x1 - ov_x0 + 1) as f32;
+                    let min_w = ((prev.x1 - prev.x0 + 1).min(c.x1 - c.x0 + 1)) as f32;
+                    let comb_h = (prev.y1.max(c.y1) - prev.y0.min(c.y0) + 1) as f32;
+                    if ov / min_w >= 0.40 && comb_h <= typ_h * 1.35 {
+                        prev.x0 = prev.x0.min(c.x0);
+                        prev.x1 = prev.x1.max(c.x1);
+                        prev.y0 = prev.y0.min(c.y0);
+                        prev.y1 = prev.y1.max(c.y1);
+                        prev.area += c.area;
+                        continue;
+                    }
+                }
+            }
+            merged.push(c);
+        }
+
+        // Split wide touching-letter components at their deepest vertical ink valley
+        let mut final_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for c in merged {
+            let mut stack = vec![(c.x0, c.x1 + 1)];
+            while let Some((a, b)) = stack.pop() {
+                let cw = b - a;
+                if (cw as f32) > typ_h * 1.40 && cw >= 8 {
+                    let margin = (cw / 5).max(2);
+                    let mut best_x = a + cw / 2;
+                    let mut best_v = f32::INFINITY;
+                    for x in (a + margin)..(b - margin) {
+                        let col_s: f32 = (c.y0..=c.y1)
+                            .map(|y| img.pixels[(ly0 + y) * w + x])
+                            .sum();
+                        if col_s < best_v {
+                            best_v = col_s;
+                            best_x = x;
+                        }
+                    }
+                    if best_x > a + 1 && b > best_x + 1 {
+                        stack.push((best_x, b));
+                        stack.push((a, best_x));
+                        continue;
+                    }
+                }
+                final_boxes.push((a, b, c.y0, c.y1 + 1));
+            }
+        }
+        final_boxes.sort_by_key(|b| b.0);
+
+        if final_boxes.is_empty() {
+            continue;
+        }
+        let mut widths: Vec<usize> = final_boxes.iter().map(|b| b.1 - b.0).collect();
         widths.sort_unstable();
         let median_w = widths[widths.len() / 2] as f32;
-        let space_thresh = (median_w * 0.45).max(lh as f32 * 0.22);
+        let space_thresh = (median_w * 0.50).max(typ_h * 0.25);
 
         let mut tokens = Vec::new();
-        for (i, &(x0, x1)) in spans.iter().enumerate() {
-            if i > 0 {
-                let gap = (x0 - spans[i - 1].1) as f32;
+        for (i, &(x0, x1, y0, y1)) in final_boxes.iter().enumerate() {
+            if i > 0 && x0 > final_boxes[i - 1].1 {
+                let gap = (x0 - final_boxes[i - 1].1) as f32;
                 if gap > space_thresh {
                     tokens.push(LineToken::Space);
                 }
             }
             let cw = x1 - x0;
-            let mut crop = vec![0.0f32; cw * lh];
-            for y in 0..lh {
+            let ch = y1 - y0;
+            let mut crop = vec![0.0f32; cw * ch];
+            for y in 0..ch {
                 for x in 0..cw {
-                    crop[y * cw + x] = img.pixels[(ly0 + y) * w + (x0 + x)];
+                    crop[y * cw + x] = img.pixels[(ly0 + y0 + y) * w + (x0 + x)];
                 }
             }
-            tokens.push(LineToken::Glyph(normalize_glyph_32x32(&crop, cw, lh)));
+            tokens.push(LineToken::Glyph(normalize_glyph_32x32(&crop, cw, ch)));
         }
         result.push(tokens);
     }

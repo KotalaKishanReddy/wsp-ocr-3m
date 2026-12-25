@@ -1,8 +1,8 @@
 === WSP-OCR-3M: Weight-Space Programmed OCR Neural Network ===
 Training epochs: 0 (100% analytically constructed weights)
-Total parameters: 3007583
+Total parameters: 3996383
   Conv1 (1->64, 5x5):     1664 params | 32 Gabor + 8 LoG + 16 Junction/Corner + 8 Sobel-Scharr
   Conv2 (64->128, 3x3):   73856 params | 32 Collinear-Thinning + 32 Curve/Arc + 32 Topological-Motifs + 32 Shift-Tolerance
   Conv3 (128->256, 3x3):  295168 params | 64 Regional-Parts + 64 Curvature-Pairs + 64 Negative-Space + 64 Multi-Scale
-  FC4   (16384->160):     2621600 params | 95 Whitened Analytical Prototypes + 65 Zone/Confusion Discriminators
-  FC5   (160->95):        15295 params | Prototype Readout + Confusion-Pair Margin Matrix
+  FC4   (16384->160):     3604700 params | 95 Whitened Analytical Prototypes + 65 Zone/Confusion Discriminators
+  FC5   (160->95):        20995 params | Prototype Readout + Confusion-Pair Margin Matrix

@@ -8,7 +8,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"WSPOCR01";
 
-/// 3,007,583-parameter Weight-Space Programmed OCR Convolutional Neural Network.
+/// 3,996,383-parameter Weight-Space Programmed OCR Convolutional Neural Network.
 ///
 /// Architecture:
 ///   Input:  1 x 32 x 32
@@ -17,9 +17,9 @@ const MAGIC: &[u8; 8] = b"WSPOCR01";
 ///   Pool1:  MaxPool2d(2x2) -> 128 x 16 x 16
 ///   Conv3:  128 -> 256 (3x3, pad=1) + ReLU    [295,168 params]
 ///   Pool2:  MaxPool2d(2x2) -> 256 x 8 x 8 = 16,384
-///   FC4:    Linear(16384 -> 160) + ReLU       [2,621,600 params]
-///   FC5:    Linear(160 -> 95)                 [15,295 params]
-///   Total:  3,007,583 parameters
+///   FC4:    Linear(16384 -> 220) + ReLU       [3,604,700 params]
+///   FC5:    Linear(220 -> 95)                 [20,995 params]
+///   Total:  3,996,383 parameters
 #[derive(Clone, Debug)]
 pub struct OcrNet {
     pub conv1: Conv2d,
@@ -35,8 +35,8 @@ impl OcrNet {
             conv1: Conv2d::new(1, 64, 5, 2),
             conv2: Conv2d::new(64, 128, 3, 1),
             conv3: Conv2d::new(128, 256, 3, 1),
-            fc4: Linear::new(16384, 160),
-            fc5: Linear::new(160, NUM_CLASSES),
+            fc4: Linear::new(16384, 220),
+            fc5: Linear::new(220, NUM_CLASSES),
         }
     }
 

@@ -19,7 +19,7 @@ fn main() {
     match args[1].as_str() {
         "build" => {
             let out_path = args.get(2).map(|s| s.as_str()).unwrap_or(DEFAULT_WEIGHTS);
-            println!("Programming 3,007,583 weights analytically (0 training epochs)...");
+            println!("Programming {} weights analytically (0 training epochs)...", ocr_weightspace::model::OcrNet::new_empty().param_count());
             let net = build_weightspace_ocr_net();
             net.save_weights(out_path)
                 .expect("Failed to save weights file");
@@ -94,6 +94,20 @@ fn main() {
                 .unwrap_or(DEFAULT_WEIGHTS);
             let net = load_or_build(weights_path);
             run_iiit5k(&net, dir, limit);
+        }
+        "emnist-digits" => {
+            let dir = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/emnist_digits");
+            let limit: usize = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(40000);
+            let weights_path = args
+                .windows(2)
+                .find(|w| w[0] == "--weights")
+                .map(|w| w[1].as_str())
+                .unwrap_or(DEFAULT_WEIGHTS);
+            let net = load_or_build(weights_path);
+            run_emnist_digits(&net, dir, limit);
         }
         _ => print_usage(),
     }
@@ -276,6 +290,91 @@ fn run_iiit5k(net: &OcrNet, dir: &str, limit: usize) {
     for s in samples {
         println!("{s}");
     }
+}
+
+fn run_emnist_digits(net: &OcrNet, dir: &str, limit: usize) {
+    let img_bytes = fs::read(Path::new(dir).join("emnist-digits-test-images-idx3-ubyte"))
+        .expect("Failed to read EMNIST images");
+    let lbl_bytes = fs::read(Path::new(dir).join("emnist-digits-test-labels-idx1-ubyte"))
+        .expect("Failed to read EMNIST labels");
+
+    let n_total = ((lbl_bytes.len() - 8).min((img_bytes.len() - 16) / 784)).min(limit);
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let chunk_size = (n_total + n_threads - 1) / n_threads;
+    let indices: Vec<usize> = (0..n_total).collect();
+
+    let img_ref = &img_bytes;
+    let lbl_ref = &lbl_bytes;
+    let results: Vec<(usize, usize, usize)> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in indices.chunks(chunk_size.max(1)) {
+            handles.push(s.spawn(move || {
+                let mut tot = 0usize;
+                let mut cor_10 = 0usize;
+                let mut cor_95 = 0usize;
+                let mut buf = vec![0.0f32; 784];
+                for &idx in chunk {
+                    let gt_digit = lbl_ref[8 + idx];
+                    let gt_ch = (b'0' + gt_digit) as char;
+                    let off = 16 + idx * 784;
+                    // EMNIST IDX images are stored transposed (col, row) -> transpose back to (row, col)
+                    for r in 0..28 {
+                        for c in 0..28 {
+                            buf[r * 28 + c] = img_ref[off + c * 28 + r] as f32 / 255.0;
+                        }
+                    }
+                    let norm = normalize_glyph_32x32(&buf, 28, 28);
+                    let logits = net.forward_logits(&norm);
+
+                    // 95-class argmax
+                    let (best_95, _) = logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                        .unwrap();
+                    if ocr_weightspace::class_to_char(best_95) == gt_ch {
+                        cor_95 += 1;
+                    }
+
+                    // 10-class digit subspace argmax ('0'..='9' = classes 16..=25)
+                    let (best_10, _) = (16usize..=25)
+                        .map(|c| (c, logits[c]))
+                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                        .unwrap();
+                    if ocr_weightspace::class_to_char(best_10) == gt_ch {
+                        cor_10 += 1;
+                    }
+                    tot += 1;
+                }
+                (tot, cor_10, cor_95)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut tot = 0usize;
+    let mut cor_10 = 0usize;
+    let mut cor_95 = 0usize;
+    for (t, c10, c95) in results {
+        tot += t;
+        cor_10 += c10;
+        cor_95 += c95;
+    }
+    println!("=== EMNIST Digits Benchmark ({tot} images) ===");
+    println!(
+        "10-Class Digit Accuracy:     {}/{} ({:.2}%)",
+        cor_10,
+        tot,
+        100.0 * cor_10 as f64 / tot.max(1) as f64
+    );
+    println!(
+        "95-Class Full-ASCII Accuracy: {}/{} ({:.2}%)",
+        cor_95,
+        tot,
+        100.0 * cor_95 as f64 / tot.max(1) as f64
+    );
 }
 
 fn run_eval(net: &OcrNet) {
