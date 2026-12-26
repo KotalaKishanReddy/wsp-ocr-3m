@@ -1,2 +1,7 @@
 /target/
 **/*.rs.bk
+# CLIP4STR-L ternary alias artifacts (multi-GB, regenerate via ternarize_clip4str.py)
+clip4str_large_3c9d881b88.pt
+clip4str_large_ternary_dequant.pt
+ocr_ternary_clip4str_l.wspt
+__pycache__/

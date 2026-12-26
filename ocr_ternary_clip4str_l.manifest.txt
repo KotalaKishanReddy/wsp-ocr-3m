@@ -1,0 +1,66 @@
+source: clip4str_large_3c9d881b88.pt sha256=e4d1638c057c6cd827c7a048715179f1a7af6a678ae2c9c75ee7fd72b1a1eccc
+container: lightning  scope=textdec  threshold_factor=0.7
+total_params: 446861247  ternarized: 103809024 (23.2%)  zero_fraction_of_ternarized: 43.3%
+packed_bytes(2bit): 25952256  kept_float_bytes: 1372208892
+
+name numel nonzero_frac cos rel_mse
+clip_model.transformer.resblocks.0.attn.in_proj_weight 1769472 0.574 0.8969 0.1957
+clip_model.transformer.resblocks.0.attn.out_proj.weight 589824 0.575 0.8981 0.1935
+clip_model.transformer.resblocks.0.mlp.c_fc.weight 2359296 0.576 0.8981 0.1934
+clip_model.transformer.resblocks.0.mlp.c_proj.weight 2359296 0.574 0.8913 0.2055
+clip_model.transformer.resblocks.1.attn.in_proj_weight 1769472 0.575 0.8979 0.1937
+clip_model.transformer.resblocks.1.attn.out_proj.weight 589824 0.576 0.8979 0.1938
+clip_model.transformer.resblocks.1.mlp.c_fc.weight 2359296 0.576 0.8982 0.1934
+clip_model.transformer.resblocks.1.mlp.c_proj.weight 2359296 0.573 0.8918 0.2048
+clip_model.transformer.resblocks.2.attn.in_proj_weight 1769472 0.575 0.8981 0.1936
+clip_model.transformer.resblocks.2.attn.out_proj.weight 589824 0.575 0.8977 0.1942
+clip_model.transformer.resblocks.2.mlp.c_fc.weight 2359296 0.576 0.8987 0.1925
+clip_model.transformer.resblocks.2.mlp.c_proj.weight 2359296 0.575 0.8973 0.1949
+clip_model.transformer.resblocks.3.attn.in_proj_weight 1769472 0.575 0.8981 0.1935
+clip_model.transformer.resblocks.3.attn.out_proj.weight 589824 0.575 0.8978 0.1939
+clip_model.transformer.resblocks.3.mlp.c_fc.weight 2359296 0.576 0.8987 0.1925
+clip_model.transformer.resblocks.3.mlp.c_proj.weight 2359296 0.573 0.8962 0.1970
+clip_model.transformer.resblocks.4.attn.in_proj_weight 1769472 0.576 0.8983 0.1930
+clip_model.transformer.resblocks.4.attn.out_proj.weight 589824 0.576 0.8987 0.1924
+clip_model.transformer.resblocks.4.mlp.c_fc.weight 2359296 0.576 0.8986 0.1925
+clip_model.transformer.resblocks.4.mlp.c_proj.weight 2359296 0.573 0.8956 0.1979
+clip_model.transformer.resblocks.5.attn.in_proj_weight 1769472 0.576 0.8978 0.1940
+clip_model.transformer.resblocks.5.attn.out_proj.weight 589824 0.576 0.8987 0.1923
+clip_model.transformer.resblocks.5.mlp.c_fc.weight 2359296 0.576 0.8988 0.1922
+clip_model.transformer.resblocks.5.mlp.c_proj.weight 2359296 0.573 0.8959 0.1975
+clip_model.transformer.resblocks.6.attn.in_proj_weight 1769472 0.575 0.8982 0.1933
+clip_model.transformer.resblocks.6.attn.out_proj.weight 589824 0.574 0.8967 0.1958
+clip_model.transformer.resblocks.6.mlp.c_fc.weight 2359296 0.576 0.8989 0.1921
+clip_model.transformer.resblocks.6.mlp.c_proj.weight 2359296 0.570 0.8925 0.2036
+clip_model.transformer.resblocks.7.attn.in_proj_weight 1769472 0.576 0.8981 0.1933
+clip_model.transformer.resblocks.7.attn.out_proj.weight 589824 0.576 0.8983 0.1930
+clip_model.transformer.resblocks.7.mlp.c_fc.weight 2359296 0.577 0.8988 0.1921
+clip_model.transformer.resblocks.7.mlp.c_proj.weight 2359296 0.569 0.8910 0.2063
+clip_model.transformer.resblocks.8.attn.in_proj_weight 1769472 0.576 0.8981 0.1934
+clip_model.transformer.resblocks.8.attn.out_proj.weight 589824 0.575 0.8980 0.1936
+clip_model.transformer.resblocks.8.mlp.c_fc.weight 2359296 0.577 0.8989 0.1920
+clip_model.transformer.resblocks.8.mlp.c_proj.weight 2359296 0.570 0.8911 0.2059
+clip_model.transformer.resblocks.9.attn.in_proj_weight 1769472 0.576 0.8981 0.1935
+clip_model.transformer.resblocks.9.attn.out_proj.weight 589824 0.575 0.8977 0.1942
+clip_model.transformer.resblocks.9.mlp.c_fc.weight 2359296 0.576 0.8988 0.1922
+clip_model.transformer.resblocks.9.mlp.c_proj.weight 2359296 0.569 0.8912 0.2057
+clip_model.transformer.resblocks.10.attn.in_proj_weight 1769472 0.575 0.8982 0.1932
+clip_model.transformer.resblocks.10.attn.out_proj.weight 589824 0.575 0.8979 0.1938
+clip_model.transformer.resblocks.10.mlp.c_fc.weight 2359296 0.576 0.8989 0.1921
+clip_model.transformer.resblocks.10.mlp.c_proj.weight 2359296 0.572 0.8944 0.2001
+clip_model.transformer.resblocks.11.attn.in_proj_weight 1769472 0.576 0.8987 0.1924
+clip_model.transformer.resblocks.11.attn.out_proj.weight 589824 0.576 0.8982 0.1933
+clip_model.transformer.resblocks.11.mlp.c_fc.weight 2359296 0.577 0.8995 0.1911
+clip_model.transformer.resblocks.11.mlp.c_proj.weight 2359296 0.572 0.8956 0.1982
+visual_decoder.layers.0.self_attn.in_proj_weight 1769472 0.511 0.8617 0.2575
+visual_decoder.layers.0.self_attn.out_proj.weight 589824 0.539 0.8662 0.2497
+visual_decoder.layers.0.cross_attn.in_proj_weight 1769472 0.567 0.8888 0.2100
+visual_decoder.layers.0.cross_attn.out_proj.weight 589824 0.497 0.8679 0.2467
+visual_decoder.layers.0.linear1.weight 2359296 0.523 0.8613 0.2582
+visual_decoder.layers.0.linear2.weight 2359296 0.532 0.8855 0.2159
+cross_decoder.layers.0.self_attn.in_proj_weight 1769472 0.512 0.8595 0.2614
+cross_decoder.layers.0.self_attn.out_proj.weight 589824 0.541 0.8692 0.2445
+cross_decoder.layers.0.cross_attn.in_proj_weight 1769472 0.566 0.8902 0.2076
+cross_decoder.layers.0.cross_attn.out_proj.weight 589824 0.531 0.8730 0.2379
+cross_decoder.layers.0.linear1.weight 2359296 0.538 0.8619 0.2572
+cross_decoder.layers.0.linear2.weight 2359296 0.512 0.8796 0.2261
