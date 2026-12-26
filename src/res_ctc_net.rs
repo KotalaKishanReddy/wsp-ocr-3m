@@ -178,11 +178,11 @@ impl ResCtcNet {
         })
     }
 
-    pub fn predict_word(&self, img_32x160: &[f32]) -> String {
-        let x1 = max_pool_2x2(&self.conv1.forward_relu(img_32x160, 32, 160), 64, 32, 160); // 64x16x80
-        let x2 = max_pool_2x2(&self.res1.forward(&x1, 16, 80), 128, 16, 80); // 128x8x40
-        let x3 = max_pool_2x1(&self.res2.forward(&x2, 8, 40), 256, 8, 40); // 256x4x40
-        let x4 = max_pool_2x1(&self.res3.forward(&x3, 4, 40), 256, 4, 40); // 256x2x40
+    pub fn forward_log_probs(&self, img_32x160: &[f32]) -> Vec<[f32; 63]> {
+        let x1 = max_pool_2x2(&self.conv1.forward_relu(img_32x160, 32, 160), 64, 32, 160);
+        let x2 = max_pool_2x2(&self.res1.forward(&x1, 16, 80), 128, 16, 80);
+        let x3 = max_pool_2x1(&self.res2.forward(&x2, 8, 40), 256, 8, 40);
+        let x4 = max_pool_2x1(&self.res3.forward(&x3, 4, 40), 256, 4, 40);
 
         let t_len = 40usize;
         let mut seq = vec![0.0f32; t_len * 256];
@@ -215,11 +215,27 @@ impl ResCtcNet {
             h2[t * 448 + 224..(t + 1) * 448].copy_from_slice(&r2[t * 224..(t + 1) * 224]);
         }
 
-        let mut out = String::new();
-        let mut prev = 0usize;
+        let mut out = Vec::with_capacity(t_len);
         for t in 0..t_len {
             let logits = self.fc.forward(&h2[t * 448..(t + 1) * 448], false);
-            let (best, _) = logits
+            let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f32 = logits.iter().map(|&v| (v - max_v).exp()).sum();
+            let log_z = max_v + sum_exp.ln();
+            let mut lp = [0.0f32; 63];
+            for c in 0..63 {
+                lp[c] = logits[c] - log_z;
+            }
+            out.push(lp);
+        }
+        out
+    }
+
+    pub fn predict_word(&self, img_32x160: &[f32]) -> String {
+        let lps = self.forward_log_probs(img_32x160);
+        let mut out = String::new();
+        let mut prev = 0usize;
+        for lp in &lps {
+            let (best, _) = lp
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
@@ -230,5 +246,116 @@ impl ResCtcNet {
             prev = best;
         }
         out
+    }
+
+    pub fn predict_word_beam_poltta(&self, img_32x160: &[f32], beam_w: usize) -> String {
+        let lp1 = self.forward_log_probs(img_32x160);
+        let inv: Vec<f32> = img_32x160.iter().map(|&v| -v).collect();
+        let lp2 = self.forward_log_probs(&inv);
+        let conf = |lps: &[[f32; 63]]| -> f32 {
+            lps.iter()
+                .map(|row| row.iter().copied().fold(f32::NEG_INFINITY, f32::max))
+                .sum::<f32>()
+                / lps.len() as f32
+        };
+        let chosen = if conf(&lp1) >= conf(&lp2) { &lp1 } else { &lp2 };
+        ctc_beam_decode(chosen, beam_w)
+    }
+}
+
+fn logaddexp(a: f32, b: f32) -> f32 {
+    if a <= -1e8 { return b; }
+    if b <= -1e8 { return a; }
+    let m = a.max(b);
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+pub fn ctc_beam_decode(log_probs: &[[f32; 63]], beam_w: usize) -> String {
+    use std::collections::HashMap;
+    let mut beam: HashMap<Vec<u8>, (f32, f32)> = HashMap::new();
+    beam.insert(Vec::new(), (0.0, -1e9));
+
+    for lp in log_probs {
+        let mut idx_vals: Vec<(usize, f32)> = lp.iter().copied().enumerate().collect();
+        idx_vals.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let mut top_c: Vec<usize> = idx_vals.iter().take(6).map(|x| x.0).collect();
+        if !top_c.contains(&0) {
+            top_c.push(0);
+        }
+
+        let mut new_beam: HashMap<Vec<u8>, (f32, f32)> = HashMap::new();
+        let mut add = |pref: Vec<u8>, pb_add: f32, pnb_add: f32| {
+            let entry = new_beam.entry(pref).or_insert((-1e9, -1e9));
+            if pb_add > -1e8 {
+                entry.0 = logaddexp(entry.0, pb_add);
+            }
+            if pnb_add > -1e8 {
+                entry.1 = logaddexp(entry.1, pnb_add);
+            }
+        };
+
+        for (pref, (pb, pnb)) in &beam {
+            let p_tot = logaddexp(*pb, *pnb);
+            for &c in &top_c {
+                let p_c = lp[c];
+                if c == 0 {
+                    add(pref.clone(), p_tot + p_c, -1e9);
+                } else {
+                    let end_c = pref.last().copied().unwrap_or(0);
+                    let mut npref = pref.clone();
+                    npref.push(c as u8);
+                    if c as u8 == end_c {
+                        add(pref.clone(), -1e9, *pnb + p_c);
+                        add(npref, -1e9, *pb + p_c);
+                    } else {
+                        add(npref, -1e9, p_tot + p_c);
+                    }
+                }
+            }
+        }
+
+        let mut scored: Vec<(Vec<u8>, (f32, f32))> = new_beam.into_iter().collect();
+        scored.sort_by(|a, b| {
+            logaddexp(b.1 .0, b.1 .1)
+                .partial_cmp(&logaddexp(a.1 .0, a.1 .1))
+                .unwrap()
+        });
+        scored.truncate(beam_w.max(1));
+        beam = scored.into_iter().collect();
+    }
+
+    let best = beam
+        .into_iter()
+        .max_by(|a, b| {
+            logaddexp(a.1 .0, a.1 .1)
+                .partial_cmp(&logaddexp(b.1 .0, b.1 .1))
+                .unwrap()
+        })
+        .map(|x| x.0)
+        .unwrap_or_default();
+
+    best.into_iter().map(|c| CTC_CHARS[(c - 1) as usize] as char).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ctc_beam_decode_basic() {
+        let mut lps = vec![[-10.0f32; 63]; 5];
+        // Frame 0: 'H' (index 18 => 10 + 7 = 17 => 1-indexed 18)
+        lps[0][18] = -0.01;
+        lps[1][18] = -0.01; // duplicate H
+        lps[2][0] = -0.01;  // blank
+        lps[3][45] = -0.01; // 'i' (10 + 26 + 8 = 44 => 1-indexed 45)
+        lps[4][0] = -0.01;
+        assert_eq!(ctc_beam_decode(&lps, 6), "Hi");
+    }
+
+    #[test]
+    fn test_invalid_magic_returns_err() {
+        let res = ResCtcNet::load_weights("/nonexistent/file.wsp");
+        assert!(res.is_err());
     }
 }

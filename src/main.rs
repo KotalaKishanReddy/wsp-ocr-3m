@@ -8,8 +8,82 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+const DEFAULT_RES_WEIGHTS: &str = "ocr_rescrnn_4m.wsp";
 const DEFAULT_WEIGHTS: &str = "ocr_wsp_3m.wsp";
-const DEFAULT_MANIFEST: &str = "ocr_wsp_3m.manifest.txt";
+const DEFAULT_MANIFEST: &str = "experiments/ocr_wsp_3m.manifest.txt";
+
+fn read_magic(path: &str) -> std::io::Result<[u8; 8]> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    Ok(magic)
+}
+
+fn image_to_32x160(img: &GrayImage, single_char: bool) -> Vec<f32> {
+    if single_char {
+        let norm32 = normalize_glyph_32x32(&img.pixels, img.width, img.height);
+        let mut canvas = vec![1.0f32; 32 * 160];
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = 1.0 - norm32[y * 32 + x];
+                canvas[y * 160 + (64 + x)] = (v - 0.5) * 2.0;
+            }
+        }
+        return canvas;
+    }
+    let mut out = vec![0.0f32; 32 * 160];
+    for oy in 0..32 {
+        let sy = (oy as f32 + 0.5) * (img.height as f32 / 32.0) - 0.5;
+        let iy0 = (sy.floor() as isize).clamp(0, img.height as isize - 1) as usize;
+        let iy1 = (iy0 + 1).min(img.height - 1);
+        let fy = (sy - sy.floor()).clamp(0.0, 1.0);
+        for ox in 0..160 {
+            let sx = (ox as f32 + 0.5) * (img.width as f32 / 160.0) - 0.5;
+            let ix0 = (sx.floor() as isize).clamp(0, img.width as isize - 1) as usize;
+            let ix1 = (ix0 + 1).min(img.width - 1);
+            let fx = (sx - sx.floor()).clamp(0.0, 1.0);
+            let v00 = img.pixels[iy0 * img.width + ix0];
+            let v01 = img.pixels[iy0 * img.width + ix1];
+            let v10 = img.pixels[iy1 * img.width + ix0];
+            let v11 = img.pixels[iy1 * img.width + ix1];
+            let v = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v01) + fy * ((1.0 - fx) * v10 + fx * v11);
+            // GrayImage::load stores ink=1.0, paper=0.0 -> invert to raw grayscale and scale to [-1, 1]
+            let raw = 1.0 - v;
+            out[oy * 160 + ox] = (raw - 0.5) * 2.0;
+        }
+    }
+    out
+}
+
+fn discover_fonts() -> Vec<String> {
+    let preferred = [
+        "/usr/share/fonts/TTF/FiraSans-SemiBoldItalic.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMonoNL-Medium.ttf",
+        "/usr/share/fonts/adobe-source-code-pro/SourceCodePro-Bold.otf",
+        "/usr/share/fonts/noto/NotoSerif-MediumItalic.ttf",
+    ];
+    let mut found: Vec<String> = preferred
+        .iter()
+        .filter(|p| Path::new(p).exists())
+        .map(|s| s.to_string())
+        .collect();
+    if found.is_empty() {
+        if let Ok(out) = Command::new("fc-list").args(["--format=%{file}\n"]).output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let p = line.trim();
+                if (p.ends_with(".ttf") || p.ends_with(".otf")) && Path::new(p).exists() {
+                    found.push(p.to_string());
+                    if found.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -36,41 +110,88 @@ fn main() {
         }
         "predict" => {
             if args.len() < 3 {
-                eprintln!("Usage: ocr-weightspace predict <image_path> [--char] [--weights <path>]");
+                eprintln!("Usage: ocr-weightspace predict <image_path> [--char] [--beam] [--weights <path>]");
                 std::process::exit(1);
             }
             let img_path = &args[2];
             let single_char = args.iter().any(|a| a == "--char");
+            let use_beam = args.iter().any(|a| a == "--beam");
             let weights_path = args
                 .windows(2)
                 .find(|w| w[0] == "--weights")
                 .map(|w| w[1].as_str())
-                .unwrap_or(DEFAULT_WEIGHTS);
+                .unwrap_or(if Path::new(DEFAULT_RES_WEIGHTS).exists() {
+                    DEFAULT_RES_WEIGHTS
+                } else {
+                    DEFAULT_WEIGHTS
+                });
 
-            let net = load_or_build(weights_path);
-            let img = GrayImage::load(img_path).expect("Failed to load image");
-
-            if single_char {
-                let norm = normalize_glyph_32x32(&img.pixels, img.width, img.height);
-                let top5 = net.predict_topk(&norm, 5);
-                println!("Top-5 predictions:");
-                for (ch, p) in top5 {
-                    println!("  '{}'  ({:.2}%)", ch, p * 100.0);
+            let img = match GrayImage::load(img_path) {
+                Ok(im) => im,
+                Err(e) => {
+                    eprintln!("Error loading image '{}': {}", img_path, e);
+                    std::process::exit(1);
                 }
-            } else {
-                let lines = segment_lines(&img);
-                for line in lines {
-                    let mut out = String::new();
-                    for tok in line {
-                        match tok {
-                            LineToken::Space => out.push(' '),
-                            LineToken::Glyph(g) => {
-                                let top = net.predict_topk(&g, 1);
-                                out.push(top[0].0);
+            };
+            let magic = match read_magic(weights_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Error reading weights '{}': {}", weights_path, e);
+                    std::process::exit(1);
+                }
+            };
+
+            match &magic {
+                b"WSPRCTC1" => {
+                    let net = ResCtcNet::load_weights(weights_path).unwrap_or_else(|e| {
+                        eprintln!("Failed to load WSPRCTC1 weights: {}", e);
+                        std::process::exit(1);
+                    });
+                    let x = image_to_32x160(&img, single_char);
+                    let word = if use_beam {
+                        net.predict_word_beam_poltta(&x, 6)
+                    } else {
+                        net.predict_word(&x)
+                    };
+                    println!("{word}");
+                }
+                b"WSPCTC01" => {
+                    let net = CtcNet::load_weights(weights_path).unwrap_or_else(|e| {
+                        eprintln!("Failed to load WSPCTC01 weights: {}", e);
+                        std::process::exit(1);
+                    });
+                    let x = image_to_32x160(&img, single_char);
+                    println!("{}", net.predict_word(&x));
+                }
+                b"WSPOCR01" => {
+                    let net = load_or_build(weights_path);
+                    if single_char {
+                        let norm = normalize_glyph_32x32(&img.pixels, img.width, img.height);
+                        let top5 = net.predict_topk(&norm, 5);
+                        println!("Top-5 predictions:");
+                        for (ch, p) in top5 {
+                            println!("  '{}'  ({:.2}%)", ch, p * 100.0);
+                        }
+                    } else {
+                        let lines = segment_lines(&img);
+                        for line in lines {
+                            let mut out = String::new();
+                            for tok in line {
+                                match tok {
+                                    LineToken::Space => out.push(' '),
+                                    LineToken::Glyph(g) => {
+                                        let top = net.predict_topk(&g, 1);
+                                        out.push(top[0].0);
+                                    }
+                                }
                             }
+                            println!("{out}");
                         }
                     }
-                    println!("{out}");
+                }
+                _ => {
+                    eprintln!("Unknown weights magic header in '{}': {:?}", weights_path, magic);
+                    std::process::exit(1);
                 }
             }
         }
@@ -132,6 +253,15 @@ fn main() {
                 .unwrap_or("ocr_rescrnn_4m.wsp");
             let net = ResCtcNet::load_weights(weights_path).expect("Failed to load ResCTC weights");
             run_iiit5k_res(&net, dir, limit);
+        }
+        "eval-res" => {
+            let weights_path = args
+                .windows(2)
+                .find(|w| w[0] == "--weights")
+                .map(|w| w[1].as_str())
+                .unwrap_or("ocr_rescrnn_4m.wsp");
+            let net = ResCtcNet::load_weights(weights_path).expect("Failed to load ResCTC weights");
+            run_eval_res(&net);
         }
         _ => print_usage(),
     }
@@ -596,11 +726,9 @@ fn run_emnist_digits(net: &OcrNet, dir: &str, limit: usize) {
     );
 }
 
-fn run_eval(net: &OcrNet) {
+fn run_eval_res(net: &ResCtcNet) {
     let tmp_dir = "/tmp/wsp_ocr_eval";
     let _ = fs::create_dir_all(tmp_dir);
-
-    // Discover a few real installed fonts via fc-list or fallback to standard names
     let fonts = [
         "/usr/share/fonts/TTF/FiraSans-SemiBoldItalic.ttf",
         "/usr/share/fonts/TTF/JetBrainsMonoNL-Medium.ttf",
@@ -608,6 +736,47 @@ fn run_eval(net: &OcrNet) {
         "/home/kotalakishanreddy/.fonts/zed-sans/zed-sans-bold.ttf",
         "/usr/share/fonts/noto/NotoSerif-MediumItalic.ttf",
     ];
+    let charset: Vec<char> = ('0'..='9').chain('A'..='Z').chain('a'..='z').collect();
+    let (mut total, mut cor_ci, mut cor_cs) = (0usize, 0usize, 0usize);
+    for font in &fonts {
+        if !Path::new(font).exists() { continue; }
+        let (mut ft, mut fci, mut fcs) = (0usize, 0usize, 0usize);
+        for &ch in &charset {
+            let pgm_path = format!("{tmp_dir}/glyph_res.pgm");
+            if !render_text_pgm(font, 48, &ch.to_string(), &pgm_path) { continue; }
+            if let Ok(img) = GrayImage::load(&pgm_path) {
+                let norm32 = normalize_glyph_32x32(&img.pixels, img.width, img.height);
+                // Center the 32x32 glyph into 32x160 (cols 64..96) with white background (-1.0)
+                // and black ink (+1.0 -> inverted to match raw printed black-on-white)
+                let mut canvas = vec![1.0f32; 32 * 160];
+                for y in 0..32 {
+                    for x in 0..32 {
+                        let v = 1.0 - norm32[y * 32 + x]; // 1.0=white, 0.0=black
+                        canvas[y * 160 + (64 + x)] = (v - 0.5) * 2.0;
+                    }
+                }
+                let pred = net.predict_word(&canvas);
+                ft += 1;
+                if pred.eq_ignore_ascii_case(&ch.to_string()) { fci += 1; }
+                if pred == ch.to_string() { fcs += 1; }
+            }
+        }
+        total += ft; cor_ci += fci; cor_cs += fcs;
+        let fname = Path::new(font).file_name().and_then(|s| s.to_str()).unwrap_or(font);
+        println!("Font {fname:<36} | CI: {fci}/{ft} ({:.1}%) | CS: {fcs}/{ft} ({:.1}%)", 100.0*fci as f64/ft.max(1) as f64, 100.0*fcs as f64/ft.max(1) as f64);
+    }
+    println!("OVERALL Multi-Font Printed (62 classes): CI {cor_ci}/{total} ({:.1}%) | CS {cor_cs}/{total} ({:.1}%)", 100.0*cor_ci as f64/total.max(1) as f64, 100.0*cor_cs as f64/total.max(1) as f64);
+}
+
+fn run_eval(net: &OcrNet) {
+    let tmp_dir = "/tmp/wsp_ocr_eval";
+    let _ = fs::create_dir_all(tmp_dir);
+
+    let fonts = discover_fonts();
+    if fonts.is_empty() {
+        eprintln!("No TrueType/OpenType fonts found via fc-list; skipping font eval.");
+        return;
+    }
 
     let charset: Vec<char> = ('0'..='9')
         .chain('A'..='Z')
