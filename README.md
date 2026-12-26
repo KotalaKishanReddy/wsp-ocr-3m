@@ -34,13 +34,32 @@
 | **v11 (`TernaryCRNN-2.3M`, `{-1,0,+1}`)** | **99.7% Ternary (`2,293,376` `{-1,0,+1}` params)** via Weight-Space Transfer + BitNet b1.58 STE + KD (`ocr_ternary_2m.wsp`) | **63.60%** Rust / **63.77%** PyTorch | **34.87%** Rust | **84.39%** |
 | **v12 (`WSP-CRNN-2.3M`, Round 10 SWA)** | Fine-tuned `lr=1e-4` + Weight-Space SWA (3 ckpts, `2,300,607` fused params) | **69.60%** Rust / **70.50%** PyTorch | **38.63%** Rust / **39.30%** PyTorch | **87.42%** |
 | **v13 (`WSP-ResCRNN-4M`, 40 frames)** | Gabor-init ResNet (3 ResBlocks) + 2-BiGRU + CTC (`4,043,135` fused params, Weight-Space SWA) | **75.13%** Rust / **75.47%** PyTorch | **40.17%** Rust / **40.63%** PyTorch | **90.19%** Rust / **90.63%** PyTorch |
+| **v14 (`WSP-ResCRNN-4M v3`, Beam+PolTTA)** | Multi-task fine-tuning (`IIIT5K+IC13+SVT+MJSynth+MultiFont+EMNIST`) + CTC Prefix Beam Search + Polarity TTA | **75.97%** greedy / **76.83%** Beam+PolTTA | **41.10%** / **41.77%** | **90.41%** / **90.80%** |
+
+### Top 11 Open-Source OCR Benchmarks (`WSP-ResCRNN-4M v3`, `4.04M` fused params)
+
+| # | Benchmark | Type | Our Score (Greedy) | Our Score (Beam+PolTTA) | Metric |
+| :-: | :--- | :--- | :---: | :---: | :--- |
+| 1 | **Multi-Font Printed OCR** (310 chars, 5 fonts) | Printed Alnum | **100.00%** (`310/310`) | — | Char Acc CI (`99.03%` CS) |
+| 2 | **EMNIST Digits** (10,000 test) | Handwritten Digits | **98.89%** (`9889/10000`) | — | Accuracy (`99.08%` in v13) |
+| 3 | **MNIST** (10,000 test) | Handwritten Digits | **97.23%** (`9723/10000`) | — | Accuracy (`98.67%` in v13) |
+| 4 | **ICDAR2013** (1,015 words) | Focused Scene Text | **80.59%** (`818/1015`) | **81.97%** (`832/1015`) | Word Acc CI (`93.71%` 1-CER) |
+| 5 | **IIIT5K** (3,000 words) | Scene Text | **75.97%** (`2279/3000`) | **76.83%** (`2305/3000`) | Word Acc CI (`90.80%` 1-CER) |
+| 6 | **SVT** (647 words) | Street View Text | **67.39%** (`436/647`) | **68.32%** (`442/647`) | Word Acc CI (`88.04%` 1-CER) |
+| 7 | **SVTP** (645 words) | Perspective Scene | **50.54%** (`326/645`) | **49.92%** (`322/645`) | Word Acc CI (`78.14%` 1-CER) |
+| 8 | **ICDAR2015** (2,077 words) | Incidental Scene | **44.97%** (`934/2077`) | **45.74%** (`950/2077`) | Word Acc CI (`74.69%` 1-CER) |
+| 9 | **SVHN** (10,585 crops) | House Numbers | **38.49%** (`4074/10585`) | — | Word Acc CI (`54.69%` 1-CER) |
+| 10 | **CTW1500** (2,685 alnum crops) | Curved Scene Text | **31.51%** (`846/2685`) | — | Word Acc CI (`61.14%` 1-CER) |
+| 11 | **IAM Words** (4,352 alnum words) | Handwriting Words | **9.05%** (`394/4352`) | — | Word Acc CI (`45.32%` 1-CER) |
 
 ### EMNIST Digits (40,000 official test images, 0 Training Epochs)
+- **v14 (`WSP-ResCRNN-4M v3`):** **`98.89%`** (10,000 test images, unified multi-task model)
 - **v13 (`WSP-ResCRNN-4M`):** **`99.08%`** (10,000 test images, unified multi-task model)
 - **v8 (`WSP-OCR-4M`, 0-training analytical):** **`60.73%`** (`24,290 / 40,000` test images)
 
-### Multi-Font Printed Alphanumeric OCR (62 classes, 5 unseen system fonts, 0 Training Epochs)
-- **v1 (`3.01M`):** `75.5%` Top-1 (`234 / 310`) | `86.8%` Top-3 (`269 / 310`) — `SourceCodePro-Bold`: `90.3%`
+### Multi-Font Printed Alphanumeric OCR (62 classes, 5 unseen system fonts)
+- **v14 (`WSP-ResCRNN-4M v3`):** **`100.00%` CI (`310 / 310`), `99.03%` CS (`307 / 310`)**
+- **v1 (`3.01M`, 0 training):** `75.5%` Top-1 (`234 / 310`) | `86.8%` Top-3 (`269 / 310`) — `SourceCodePro-Bold`: `90.3%`
 - **v6 (`3.996M`, `lambda=0.65`):** `75.2%` Top-1 (`233 / 310`) | `82.3%` Top-3 (`255 / 310`) — `SourceCodePro-Bold`: **`96.8%` (`60 / 62`)**
 - **v7 (`3.996M`, `lambda=2.5`):** `71.6%` Top-1 (`222 / 310`) | `80.6%` Top-3 (`250 / 310`) — `SourceCodePro-Bold`: `90.3%`
 
