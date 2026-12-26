@@ -42,7 +42,15 @@ impl GruDir {
         Ok(g)
     }
 
+    pub fn load_pub<R: Read>(r: &mut R, in_size: usize, hid_size: usize) -> std::io::Result<Self> {
+        Self::load(r, in_size, hid_size)
+    }
+
     /// Run GRU over sequence `[T, in_size]`, returning `[T, hid_size]`.
+    pub fn forward_pub(&self, seq: &[f32], t_len: usize, reverse: bool) -> Vec<f32> {
+        self.forward(seq, t_len, reverse)
+    }
+
     fn forward(&self, seq: &[f32], t_len: usize, reverse: bool) -> Vec<f32> {
         let h_sz = self.hid_size;
         let i_sz = self.in_size;

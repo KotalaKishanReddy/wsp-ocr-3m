@@ -69,9 +69,12 @@ def clip_tokenize(texts, context_length=16):
     return torch.tensor(out)
 
 
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
 def build(sd):
     clip_sd = {k[len("clip_model."):]: v for k, v in sd.items() if k.startswith("clip_model.")}
-    clip_m = clipmodel.build_model(dict(clip_sd)).float().eval()
+    clip_m = clipmodel.build_model(dict(clip_sd)).float().eval().to(DEVICE)
     def _trunc(m):
         if hasattr(m, "attn_mask") and m.attn_mask is not None:
             m.attn_mask = m.attn_mask[:16, :16]
@@ -80,7 +83,7 @@ def build(sd):
         dec = modules.Decoder(modules.DecoderLayer(768, 8, 3072, 0.0), 1, norm=nn.LayerNorm(768),
                               embed_dim=768, dropout=0.0, num_classes=95, charset_size=97, max_label_length=26)
         dec.load_state_dict({k[len(prefix):]: v for k, v in sd.items() if k.startswith(prefix)}); dec.eval()
-        return dec
+        return dec.to(DEVICE)
     return clip_m, mk("visual_decoder."), mk("cross_decoder.")
 
 
@@ -91,9 +94,9 @@ def full_forward(clip_m, vis, crs, img):
         num_steps = 26
         vis_pos = vis.pos_queries[:, :num_steps].expand(bs, -1, -1)
         crs_pos = crs.pos_queries[:, :num_steps].expand(bs, -1, -1)
-        content_mask = query_mask = torch.triu(torch.full((num_steps, num_steps), float("-inf")), 1)
-        bos = torch.full((bs, 1), tok.bos_id, dtype=torch.long)
-        tgt_in = torch.full((bs, num_steps), tok.pad_id, dtype=torch.long); tgt_in[:, 0] = tok.bos_id
+        content_mask = query_mask = torch.triu(torch.full((num_steps, num_steps), float("-inf"), device=DEVICE), 1)
+        bos = torch.full((bs, 1), tok.bos_id, dtype=torch.long, device=DEVICE)
+        tgt_in = torch.full((bs, num_steps), tok.pad_id, dtype=torch.long, device=DEVICE); tgt_in[:, 0] = tok.bos_id
         logits = []
         for i in range(num_steps):
             j = i + 1
@@ -106,7 +109,7 @@ def full_forward(clip_m, vis, crs, img):
         logits = torch.cat(logits, dim=1)
         probs = logits.softmax(-1)
         captions, _ = tok.decode_fast(probs, charset_adapter=adapter)
-        text_feat = clip_m.encode_text(clip_tokenize(captions, 16), eot=False)
+        text_feat = clip_m.encode_text(clip_tokenize(captions, 16).to(DEVICE), eot=False)
         cmem = torch.cat([memory, text_feat], dim=1)
         crs_num = logits.shape[1]
         cross_logits = []
@@ -117,7 +120,7 @@ def full_forward(clip_m, vis, crs, img):
             cross_logits.append(p_i)
             if j < crs_num: tgt_in[:, j] = p_i.squeeze().argmax(-1)
         cross_logits = torch.cat(cross_logits, dim=1)
-        query_mask[torch.triu(torch.ones(num_steps, num_steps, dtype=torch.bool), 2)] = 0
+        query_mask[torch.triu(torch.ones(num_steps, num_steps, dtype=torch.bool, device=DEVICE), 2)] = 0
         tgt_in = torch.cat([bos, logits[:, :-1].argmax(-1)], dim=1)
         tgt_pad = ((tgt_in == tok.eos_id).cumsum(-1) > 0)
         logits, _ = vis(tgt_in, memory, tgt_query=vis_pos, tgt_query_mask=query_mask[:, :tgt_in.shape[1]],
@@ -146,8 +149,8 @@ def prep_batch(raw_imgs):
     for b in raw_imgs:
         im = Image.open(io.BytesIO(b)).convert("RGB").resize((224, 224), Image.BICUBIC)
         xs.append(torch.from_numpy(np.asarray(im, dtype="float32") / 255.0).permute(2, 0, 1))
-    x = torch.stack(xs)
-    return (x - MEAN) / STD
+    x = torch.stack(xs).to(DEVICE)
+    return (x - MEAN.to(DEVICE)) / STD.to(DEVICE)
 
 
 def main():
@@ -158,10 +161,24 @@ def main():
     ap.add_argument("--benchmarks", default=",".join(BENCH))
     ap.add_argument("--out", default=f"{WSP}/ocr_ternary_clip4str_l.bench.json")
     args = ap.parse_args()
-    torch.set_num_threads(16)
+    if DEVICE == "cpu":
+        torch.set_num_threads(16)
+    print("device:", DEVICE, flush=True)
 
-    models = [("ORIGINAL", f"{WSP}/clip4str_large_3c9d881b88.pt"),
-              ("TERNARY", f"{WSP}/clip4str_large_ternary_dequant.pt")]
+    _spec = importlib.util.spec_from_file_location("tz", f"{WSP}/ternarize_clip4str.py")
+    tz = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(tz)
+    orig_sd = torch.load(f"{WSP}/clip4str_large_3c9d881b88.pt", map_location="cpu", weights_only=False)["state_dict"]
+
+    def ternary_sd(sd):
+        out = dict(sd)
+        for k, v in sd.items():
+            if tz.is_target(k, v) and tz.in_scope(k, "textdec"):
+                q, alpha = tz.ternarize_rowwise(v.float(), 0.7)
+                out[k] = alpha * q.float()
+        return out
+
+    models = [("ORIGINAL", orig_sd), ("TERNARY", ternary_sd(orig_sd))]
+    del orig_sd
     results = {}
     if True:
         try:
@@ -174,8 +191,7 @@ def main():
         print(f"{bench}: n={len(items)}", flush=True)
         for label, path in models:
             t0 = time.time()
-            sd = torch.load(path, map_location="cpu", weights_only=False)["state_dict"]
-            clip_m, vis, crs = build(sd); del sd
+            clip_m, vis, crs = build(path)
             correct = 0; ned_sum = 0.0
             for s in range(0, len(items), args.batch):
                 chunk = items[s:s + args.batch]

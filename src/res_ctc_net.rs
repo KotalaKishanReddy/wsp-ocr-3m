@@ -1,0 +1,234 @@
+use crate::ctc_net::GruDir;
+use crate::tensor::{max_pool_2x2, read_f32_slice, Conv2d, Linear};
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+const MAGIC: &[u8; 8] = b"WSPRCTC1";
+const CTC_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+#[derive(Clone, Debug)]
+pub struct ResBlock {
+    pub c1: Conv2d,
+    pub c2: Conv2d,
+    pub skip: Option<Conv2d>,
+}
+
+impl ResBlock {
+    fn load<R: Read>(r: &mut R, in_c: usize, out_c: usize) -> std::io::Result<Self> {
+        let mut c1 = Conv2d::new(in_c, out_c, 3, 1);
+        c1.weight = read_f32_slice(r, c1.weight.len())?;
+        c1.bias = read_f32_slice(r, c1.bias.len())?;
+
+        let mut c2 = Conv2d::new(out_c, out_c, 3, 1);
+        c2.weight = read_f32_slice(r, c2.weight.len())?;
+        c2.bias = read_f32_slice(r, c2.bias.len())?;
+
+        let skip = if in_c != out_c {
+            let mut s = Conv2d::new(in_c, out_c, 1, 0);
+            s.weight = read_f32_slice(r, s.weight.len())?;
+            s.bias = read_f32_slice(r, s.bias.len())?;
+            Some(s)
+        } else {
+            None
+        };
+        Ok(Self { c1, c2, skip })
+    }
+
+    fn forward(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let h1 = self.c1.forward_relu(x, h, w);
+        // c2 linear (without ReLU first)
+        let mut out = conv2d_linear(&self.c2, &h1, h, w);
+        if let Some(ref s) = self.skip {
+            let sk = conv2d_linear(s, x, h, w);
+            for i in 0..out.len() {
+                let v = out[i] + sk[i];
+                out[i] = if v > 0.0 { v } else { 0.0 };
+            }
+        } else {
+            for i in 0..out.len() {
+                let v = out[i] + x[i];
+                out[i] = if v > 0.0 { v } else { 0.0 };
+            }
+        }
+        out
+    }
+}
+
+fn conv2d_linear(c: &Conv2d, input: &[f32], h: usize, w: usize) -> Vec<f32> {
+    let out_h = h + 2 * c.pad - c.k + 1;
+    let out_w = w + 2 * c.pad - c.k + 1;
+    let mut out = vec![0.0f32; c.out_c * out_h * out_w];
+    let k2 = c.k * c.k;
+    for oc in 0..c.out_c {
+        let b = c.bias[oc];
+        let out_base = oc * out_h * out_w;
+        for i in 0..(out_h * out_w) {
+            out[out_base + i] = b;
+        }
+        let w_oc_base = oc * c.in_c * k2;
+        for ic in 0..c.in_c {
+            let in_base = ic * h * w;
+            let slice = &c.weight[w_oc_base + ic * k2..w_oc_base + (ic + 1) * k2];
+            for oy in 0..out_h {
+                let iy0 = oy as isize - c.pad as isize;
+                for ox in 0..out_w {
+                    let ix0 = ox as isize - c.pad as isize;
+                    let mut acc = 0.0f32;
+                    for ky in 0..c.k {
+                        let iy = iy0 + ky as isize;
+                        if iy < 0 || iy >= h as isize { continue; }
+                        let row_in = in_base + (iy as usize) * w;
+                        let row_w = ky * c.k;
+                        for kx in 0..c.k {
+                            let ix = ix0 + kx as isize;
+                            if ix >= 0 && ix < w as isize {
+                                acc += input[row_in + ix as usize] * slice[row_w + kx];
+                            }
+                        }
+                    }
+                    out[out_base + oy * out_w + ox] += acc;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn max_pool_2x1(input: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
+    let out_h = h / 2;
+    let mut out = vec![0.0f32; c * out_h * w];
+    for ch in 0..c {
+        let in_b = ch * h * w;
+        let out_b = ch * out_h * w;
+        for oy in 0..out_h {
+            let iy = oy * 2;
+            for x in 0..w {
+                out[out_b + oy * w + x] =
+                    input[in_b + iy * w + x].max(input[in_b + (iy + 1) * w + x]);
+            }
+        }
+    }
+    out
+}
+
+/// 4,043,135-parameter Gabor-init ResNet + 2-Layer BiGRU + CTC Network (32x160 -> 40 frames).
+#[derive(Clone, Debug)]
+pub struct ResCtcNet {
+    pub conv1: Conv2d,
+    pub res1: ResBlock,
+    pub res2: ResBlock,
+    pub res3: ResBlock,
+    pub conv5_w: Vec<f32>,
+    pub conv5_b: Vec<f32>,
+    pub gru1_fwd: GruDir,
+    pub gru1_rev: GruDir,
+    pub gru2_fwd: GruDir,
+    pub gru2_rev: GruDir,
+    pub fc: Linear,
+}
+
+impl ResCtcNet {
+    pub fn load_weights<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let mut r = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid WSPRCTC1 magic",
+            ));
+        }
+        let mut tot_buf = [0u8; 8];
+        r.read_exact(&mut tot_buf)?;
+
+        let mut conv1 = Conv2d::new(1, 64, 5, 2);
+        conv1.weight = read_f32_slice(&mut r, conv1.weight.len())?;
+        conv1.bias = read_f32_slice(&mut r, conv1.bias.len())?;
+
+        let res1 = ResBlock::load(&mut r, 64, 128)?;
+        let res2 = ResBlock::load(&mut r, 128, 256)?;
+        let res3 = ResBlock::load(&mut r, 256, 256)?;
+
+        let conv5_w = read_f32_slice(&mut r, 256 * 256 * 2)?;
+        let conv5_b = read_f32_slice(&mut r, 256)?;
+
+        let gru1_fwd = GruDir::load_pub(&mut r, 256, 224)?;
+        let gru1_rev = GruDir::load_pub(&mut r, 256, 224)?;
+        let gru2_fwd = GruDir::load_pub(&mut r, 448, 224)?;
+        let gru2_rev = GruDir::load_pub(&mut r, 448, 224)?;
+
+        let mut fc = Linear::new(448, 63);
+        fc.weight = read_f32_slice(&mut r, fc.weight.len())?;
+        fc.bias = read_f32_slice(&mut r, fc.bias.len())?;
+
+        Ok(Self {
+            conv1,
+            res1,
+            res2,
+            res3,
+            conv5_w,
+            conv5_b,
+            gru1_fwd,
+            gru1_rev,
+            gru2_fwd,
+            gru2_rev,
+            fc,
+        })
+    }
+
+    pub fn predict_word(&self, img_32x160: &[f32]) -> String {
+        let x1 = max_pool_2x2(&self.conv1.forward_relu(img_32x160, 32, 160), 64, 32, 160); // 64x16x80
+        let x2 = max_pool_2x2(&self.res1.forward(&x1, 16, 80), 128, 16, 80); // 128x8x40
+        let x3 = max_pool_2x1(&self.res2.forward(&x2, 8, 40), 256, 8, 40); // 256x4x40
+        let x4 = max_pool_2x1(&self.res3.forward(&x3, 4, 40), 256, 4, 40); // 256x2x40
+
+        let t_len = 40usize;
+        let mut seq = vec![0.0f32; t_len * 256];
+        for t in 0..t_len {
+            for oc in 0..256 {
+                let mut sum = self.conv5_b[oc];
+                let w_oc = oc * 256 * 2;
+                for ic in 0..256 {
+                    let v0 = x4[(ic * 2) * t_len + t];
+                    let v1 = x4[(ic * 2 + 1) * t_len + t];
+                    sum += v0 * self.conv5_w[w_oc + ic * 2] + v1 * self.conv5_w[w_oc + ic * 2 + 1];
+                }
+                seq[t * 256 + oc] = if sum > 0.0 { sum } else { 0.0 };
+            }
+        }
+
+        let f1 = self.gru1_fwd.forward_pub(&seq, t_len, false);
+        let r1 = self.gru1_rev.forward_pub(&seq, t_len, true);
+        let mut h1 = vec![0.0f32; t_len * 448];
+        for t in 0..t_len {
+            h1[t * 448..t * 448 + 224].copy_from_slice(&f1[t * 224..(t + 1) * 224]);
+            h1[t * 448 + 224..(t + 1) * 448].copy_from_slice(&r1[t * 224..(t + 1) * 224]);
+        }
+
+        let f2 = self.gru2_fwd.forward_pub(&h1, t_len, false);
+        let r2 = self.gru2_rev.forward_pub(&h1, t_len, true);
+        let mut h2 = vec![0.0f32; t_len * 448];
+        for t in 0..t_len {
+            h2[t * 448..t * 448 + 224].copy_from_slice(&f2[t * 224..(t + 1) * 224]);
+            h2[t * 448 + 224..(t + 1) * 448].copy_from_slice(&r2[t * 224..(t + 1) * 224]);
+        }
+
+        let mut out = String::new();
+        let mut prev = 0usize;
+        for t in 0..t_len {
+            let logits = self.fc.forward(&h2[t * 448..(t + 1) * 448], false);
+            let (best, _) = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap();
+            if best != 0 && best != prev {
+                out.push(CTC_CHARS[best - 1] as char);
+            }
+            prev = best;
+        }
+        out
+    }
+}

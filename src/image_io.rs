@@ -11,8 +11,17 @@ pub struct GrayImage {
 }
 
 impl GrayImage {
-    /// Load a raw PGM/image resized bilinearly to `128 x 32` and normalized to `[-1.0, 1.0]` (for `CtcNet`).
+    /// Load a raw PGM resized bilinearly to `128 x 32` and normalized to `[-1.0, 1.0]` (for `CtcNet`).
     pub fn load_32x128_raw<P: AsRef<Path>>(path: P) -> Result<Vec<f32>, String> {
+        Self::load_32xw_raw(path, 128)
+    }
+
+    /// Load a raw PGM resized bilinearly to `160 x 32` and normalized to `[-1.0, 1.0]` (for `ResCtcNet`).
+    pub fn load_32x160_raw<P: AsRef<Path>>(path: P) -> Result<Vec<f32>, String> {
+        Self::load_32xw_raw(path, 160)
+    }
+
+    fn load_32xw_raw<P: AsRef<Path>>(path: P, target_w: usize) -> Result<Vec<f32>, String> {
         let p = path.as_ref();
         let data = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
         let mut idx = 0usize;
@@ -47,14 +56,14 @@ impl GrayImage {
             idx += 1;
         }
         let pix = &data[idx..idx + w * h];
-        let mut out = vec![0.0f32; 32 * 128];
+        let mut out = vec![0.0f32; 32 * target_w];
         for oy in 0..32 {
             let sy = (oy as f32 + 0.5) * (h as f32 / 32.0) - 0.5;
             let y0 = sy.floor().clamp(0.0, (h - 1) as f32) as usize;
             let y1 = (y0 + 1).min(h - 1);
             let fy = (sy - y0 as f32).clamp(0.0, 1.0);
-            for ox in 0..128 {
-                let sx = (ox as f32 + 0.5) * (w as f32 / 128.0) - 0.5;
+            for ox in 0..target_w {
+                let sx = (ox as f32 + 0.5) * (w as f32 / target_w as f32) - 0.5;
                 let x0 = sx.floor().clamp(0.0, (w - 1) as f32) as usize;
                 let x1 = (x0 + 1).min(w - 1);
                 let fx = (sx - x0 as f32).clamp(0.0, 1.0);
@@ -64,7 +73,7 @@ impl GrayImage {
                 let v11 = pix[y1 * w + x1] as f32 / maxv;
                 let v = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
                     + (v01 * (1.0 - fx) + v11 * fx) * fy;
-                out[oy * 128 + ox] = (v - 0.5) * 2.0;
+                out[oy * target_w + ox] = (v - 0.5) * 2.0;
             }
         }
         Ok(out)

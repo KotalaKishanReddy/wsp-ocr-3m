@@ -33,10 +33,11 @@
 | **v10 (`WSP-CRNN-2.3M`, GPU+SWA)** | Gabor-init 5-Conv + 2-BiGRU + CTC (`2,300,607` fused params), trained on RTX 3050 + Weight-Space SWA | **68.90%** Rust / **69.73%** PyTorch | **38.43%** Rust / **39.13%** PyTorch | **87.26%** |
 | **v11 (`TernaryCRNN-2.3M`, `{-1,0,+1}`)** | **99.7% Ternary (`2,293,376` `{-1,0,+1}` params)** via Weight-Space Transfer + BitNet b1.58 STE + KD (`ocr_ternary_2m.wsp`) | **63.60%** Rust / **63.77%** PyTorch | **34.87%** Rust | **84.39%** |
 | **v12 (`WSP-CRNN-2.3M`, Round 10 SWA)** | Fine-tuned `lr=1e-4` + Weight-Space SWA (3 ckpts, `2,300,607` fused params) | **69.60%** Rust / **70.50%** PyTorch | **38.63%** Rust / **39.30%** PyTorch | **87.42%** |
+| **v13 (`WSP-ResCRNN-4M`, 40 frames)** | Gabor-init ResNet (3 ResBlocks) + 2-BiGRU + CTC (`4,043,135` fused params, Weight-Space SWA) | **75.13%** Rust / **75.47%** PyTorch | **40.17%** Rust / **40.63%** PyTorch | **90.19%** Rust / **90.63%** PyTorch |
 
 ### EMNIST Digits (40,000 official test images, 0 Training Epochs)
-- **10-Class Digit Accuracy: `60.73%` (`24,290 / 40,000`)**
-- **95-Class Full-ASCII Accuracy: `31.17%` (`12,469 / 40,000`)**
+- **v13 (`WSP-ResCRNN-4M`):** **`99.08%`** (10,000 test images, unified multi-task model)
+- **v8 (`WSP-OCR-4M`, 0-training analytical):** **`60.73%`** (`24,290 / 40,000` test images)
 
 ### Multi-Font Printed Alphanumeric OCR (62 classes, 5 unseen system fonts, 0 Training Epochs)
 - **v1 (`3.01M`):** `75.5%` Top-1 (`234 / 310`) | `86.8%` Top-3 (`269 / 310`) — `SourceCodePro-Bold`: `90.3%`

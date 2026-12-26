@@ -1,6 +1,7 @@
 use ocr_weightspace::ctc_net::CtcNet;
 use ocr_weightspace::image_io::{normalize_glyph_32x32, segment_lines, GrayImage, LineToken};
 use ocr_weightspace::model::OcrNet;
+use ocr_weightspace::res_ctc_net::ResCtcNet;
 use ocr_weightspace::weightspace::{build_weightspace_ocr_net, write_manifest};
 use std::env;
 use std::fs;
@@ -120,6 +121,17 @@ fn main() {
                 .unwrap_or("ocr_ctc_2m.wsp");
             let net = CtcNet::load_weights(weights_path).expect("Failed to load CTC weights");
             run_iiit5k_ctc(&net, dir, limit);
+        }
+        "iiit5k-res" => {
+            let dir = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/iiit5k_test");
+            let limit: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3000);
+            let weights_path = args
+                .windows(2)
+                .find(|w| w[0] == "--weights")
+                .map(|w| w[1].as_str())
+                .unwrap_or("ocr_rescrnn_4m.wsp");
+            let net = ResCtcNet::load_weights(weights_path).expect("Failed to load ResCTC weights");
+            run_iiit5k_res(&net, dir, limit);
         }
         _ => print_usage(),
     }
@@ -294,6 +306,54 @@ fn decode_cca_viterbi(net: &OcrNet, img: &GrayImage) -> String {
         flush_word(&mut word_cands, &mut out);
     }
     out
+}
+
+fn run_iiit5k_res(net: &ResCtcNet, dir: &str, limit: usize) {
+    let labels_path = Path::new(dir).join("labels.tsv");
+    let content = fs::read_to_string(&labels_path).expect("Failed to read labels.tsv");
+    let entries: Vec<(String, String)> = content
+        .lines()
+        .take(limit)
+        .filter_map(|line| {
+            let mut parts = line.splitn(2, '\t');
+            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+        })
+        .collect();
+
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let chunk_size = (entries.len() + n_threads - 1) / n_threads;
+    let results: Vec<(usize, usize, usize, f64)> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in entries.chunks(chunk_size.max(1)) {
+            handles.push(s.spawn(move || {
+                let (mut total, mut ci, mut cs, mut ned) = (0usize, 0usize, 0usize, 0.0f64);
+                for (fname, gt) in chunk {
+                    let Ok(img) = GrayImage::load_32x160_raw(Path::new(dir).join(fname)) else {
+                        continue;
+                    };
+                    let pred = net.predict_word(&img);
+                    let gt_n = norm_alnum_lower(gt);
+                    let pr_n = norm_alnum_lower(&pred);
+                    total += 1;
+                    if gt_n == pr_n { ci += 1; }
+                    if gt.trim() == pred.trim() { cs += 1; }
+                    let max_len = gt_n.len().max(pr_n.len()).max(1);
+                    ned += 1.0 - (edit_distance(&gt_n, &pr_n) as f64 / max_len as f64);
+                }
+                (total, ci, cs, ned)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let (mut total, mut ci, mut cs, mut ned) = (0usize, 0usize, 0usize, 0.0f64);
+    for (t, c1, c2, n) in results {
+        total += t; ci += c1; cs += c2; ned += n;
+    }
+    println!("=== IIIT5K ResCRNN Benchmark ({total} images, pure Rust inference) ===");
+    println!("Word Accuracy (case-insensitive alnum): {}/{} ({:.2}%)", ci, total, 100.0 * ci as f64 / total.max(1) as f64);
+    println!("Word Accuracy (case-sensitive):         {}/{} ({:.2}%)", cs, total, 100.0 * cs as f64 / total.max(1) as f64);
+    println!("Normalized Edit Distance (1 - CER):     {:.2}%", 100.0 * ned / total.max(1) as f64);
 }
 
 fn run_iiit5k_ctc(net: &CtcNet, dir: &str, limit: usize) {
