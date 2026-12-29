@@ -24,6 +24,13 @@ impl GrayImage {
     fn load_32xw_raw<P: AsRef<Path>>(path: P, target_w: usize) -> Result<Vec<f32>, String> {
         let p = path.as_ref();
         let data = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        Self::from_pgm_bytes_32xw_raw(&data, target_w)
+    }
+
+    pub fn from_pgm_bytes_32xw_raw(data: &[u8], target_w: usize) -> Result<Vec<f32>, String> {
+        if target_w == 0 {
+            return Err("target_w must be > 0".into());
+        }
         let mut idx = 0usize;
         let next_tok = |i: &mut usize| -> Option<String> {
             while *i < data.len() {
@@ -52,19 +59,27 @@ impl GrayImage {
         let w: usize = next_tok(&mut idx).ok_or("w")?.parse().map_err(|_| "w")?;
         let h: usize = next_tok(&mut idx).ok_or("h")?.parse().map_err(|_| "h")?;
         let maxv: f32 = next_tok(&mut idx).ok_or("maxv")?.parse().map_err(|_| "maxv")?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return Err(format!("invalid PGM dimensions: {w}x{h}"));
+        }
+        let npix = w.checked_mul(h).filter(|&n| n <= 64 * 1024 * 1024).ok_or("PGM dimensions out of bounds")?;
+        if !maxv.is_finite() || maxv <= 0.0 || maxv > 255.0 {
+            return Err(format!("invalid 8-bit P5 maxval: {maxv}"));
+        }
         if idx < data.len() && data[idx].is_ascii_whitespace() {
             idx += 1;
         }
-        let pix = &data[idx..idx + w * h];
+        let end = idx.checked_add(npix).ok_or("PGM size overflow")?;
+        let pix = data.get(idx..end).ok_or("truncated P5 pixel data")?;
         let mut out = vec![0.0f32; 32 * target_w];
         for oy in 0..32 {
             let sy = (oy as f32 + 0.5) * (h as f32 / 32.0) - 0.5;
-            let y0 = sy.floor().clamp(0.0, (h - 1) as f32) as usize;
+            let y0 = (sy.floor().clamp(0.0, (h - 1) as f32) as usize).min(h - 1);
             let y1 = (y0 + 1).min(h - 1);
             let fy = (sy - y0 as f32).clamp(0.0, 1.0);
             for ox in 0..target_w {
                 let sx = (ox as f32 + 0.5) * (w as f32 / target_w as f32) - 0.5;
-                let x0 = sx.floor().clamp(0.0, (w - 1) as f32) as usize;
+                let x0 = (sx.floor().clamp(0.0, (w - 1) as f32) as usize).min(w - 1);
                 let x1 = (x0 + 1).min(w - 1);
                 let fx = (sx - x0 as f32).clamp(0.0, 1.0);
                 let v00 = pix[y0 * w + x0] as f32 / maxv;
@@ -79,13 +94,8 @@ impl GrayImage {
         Ok(out)
     }
 
-    /// Load PGM natively or convert PNG/JPG/etc. via ImageMagick `magick`.
-    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        Self::load_with_polarity(path, None)
-    }
-
-    /// Load image with optional forced polarity (`Some(true)` = invert, `Some(false)` = normal, `None` = auto).
-    pub fn load_with_polarity<P: AsRef<Path>>(path: P, force_invert: Option<bool>) -> Result<Self, String> {
+    /// Read PGM or convert PNG/JPG via ImageMagick (`magick` with `convert` fallback) to raw PGM bytes.
+    fn read_pgm_bytes<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, String> {
         let p = path.as_ref();
         let ext = p
             .extension()
@@ -93,27 +103,117 @@ impl GrayImage {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let bytes = if ext == "pgm" {
-            fs::read(p).map_err(|e| format!("Failed to read {}: {e}", p.display()))?
-        } else {
-            let out = Command::new("magick")
-                .arg(p)
+        if ext == "pgm" {
+            return fs::read(p).map_err(|e| format!("Failed to read {}: {e}", p.display()));
+        }
+        let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let run_tool = |bin: &str| {
+            Command::new(bin)
+                .arg(&abs)
                 .arg("-colorspace")
                 .arg("Gray")
                 .arg("-depth")
                 .arg("8")
                 .arg("pgm:-")
                 .output()
-                .map_err(|e| format!("Failed to run ImageMagick magick: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "magick failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-            out.stdout
         };
+        let out = match run_tool("magick") {
+            Ok(o) => o,
+            Err(_) => run_tool("convert")
+                .map_err(|e| format!("Failed to run ImageMagick magick/convert: {e}"))?,
+        };
+        if !out.status.success() {
+            return Err(format!(
+                "ImageMagick failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(out.stdout)
+    }
 
+    /// Load raw grayscale image resized to 32 x `target_w` in [-1.0, 1.0] (for CTC models).
+    pub fn load_raw_32xw<P: AsRef<Path>>(path: P, target_w: usize) -> Result<Vec<f32>, String> {
+        let bytes = Self::read_pgm_bytes(path)?;
+        Self::from_pgm_bytes_32xw_raw(&bytes, target_w)
+    }
+
+    /// Load raw grayscale image with aspect-preserving resize & border-median pad to 48x192 (for WSPTRN01).
+    pub fn load_raw_48x192_aspect<P: AsRef<Path>>(path: P) -> Result<Vec<f32>, String> {
+        let data = Self::read_pgm_bytes(path)?;
+        let mut idx = 0usize;
+        let next_tok = |i: &mut usize| -> Option<String> {
+            while *i < data.len() {
+                let b = data[*i];
+                if b.is_ascii_whitespace() { *i += 1; }
+                else if b == b'#' { while *i < data.len() && data[*i] != b'\n' { *i += 1; } }
+                else { break; }
+            }
+            if *i >= data.len() { return None; }
+            let s = *i;
+            while *i < data.len() && !data[*i].is_ascii_whitespace() { *i += 1; }
+            Some(String::from_utf8_lossy(&data[s..*i]).into_owned())
+        };
+        let magic = next_tok(&mut idx).ok_or("empty")?;
+        if magic != "P5" { return Err("expected P5".into()); }
+        let w: usize = next_tok(&mut idx).ok_or("w")?.parse().map_err(|_| "w")?;
+        let h: usize = next_tok(&mut idx).ok_or("h")?.parse().map_err(|_| "h")?;
+        let maxv: f32 = next_tok(&mut idx).ok_or("maxv")?.parse().map_err(|_| "maxv")?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 { return Err("invalid PGM dims".into()); }
+        let npix = w.checked_mul(h).filter(|&n| n <= 64 * 1024 * 1024).ok_or("PGM overflow")?;
+        if !maxv.is_finite() || maxv <= 0.0 || maxv > 255.0 { return Err("invalid maxval".into()); }
+        if idx < data.len() && data[idx].is_ascii_whitespace() { idx += 1; }
+        let pix = data.get(idx..idx.checked_add(npix).ok_or("overflow")?).ok_or("truncated P5")?;
+
+        let new_w = ((w as f32 * 48.0 / h as f32).round() as usize).clamp(16, 192);
+        let mut res = vec![0.0f32; 48 * new_w];
+        for oy in 0..48 {
+            let sy = (oy as f32 + 0.5) * (h as f32 / 48.0) - 0.5;
+            let y0 = (sy.floor().clamp(0.0, (h - 1) as f32) as usize).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+            for ox in 0..new_w {
+                let sx = (ox as f32 + 0.5) * (w as f32 / new_w as f32) - 0.5;
+                let x0 = (sx.floor().clamp(0.0, (w - 1) as f32) as usize).min(w - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+                let v00 = pix[y0 * w + x0] as f32 / maxv;
+                let v10 = pix[y0 * w + x1] as f32 / maxv;
+                let v01 = pix[y1 * w + x0] as f32 / maxv;
+                let v11 = pix[y1 * w + x1] as f32 / maxv;
+                res[oy * new_w + ox] = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                    + (v01 * (1.0 - fx) + v11 * fx) * fy;
+            }
+        }
+        if new_w >= 192 {
+            return Ok(res.into_iter().map(|v| (v - 0.5) * 2.0).collect());
+        }
+        let mut border = Vec::with_capacity(2 * new_w + 96);
+        border.extend_from_slice(&res[0..new_w]);
+        border.extend_from_slice(&res[47 * new_w..48 * new_w]);
+        for y in 0..48 {
+            border.push(res[y * new_w]);
+            border.push(res[y * new_w + new_w - 1]);
+        }
+        border.sort_by(|a, b| a.total_cmp(b));
+        let pad_val = border[border.len() / 2];
+        let mut canvas = vec![(pad_val - 0.5) * 2.0; 48 * 192];
+        let x0 = (192 - new_w) / 2;
+        for y in 0..48 {
+            for x in 0..new_w {
+                canvas[y * 192 + x0 + x] = (res[y * new_w + x] - 0.5) * 2.0;
+            }
+        }
+        Ok(canvas)
+    }
+
+    /// Load PGM natively or convert PNG/JPG/etc. via ImageMagick `magick` / `convert`.
+    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        Self::load_with_polarity(path, None)
+    }
+
+    /// Load image with optional forced polarity (`Some(true)` = invert, `Some(false)` = normal, `None` = auto).
+    pub fn load_with_polarity<P: AsRef<Path>>(path: P, force_invert: Option<bool>) -> Result<Self, String> {
+        let bytes = Self::read_pgm_bytes(path)?;
         Self::from_pgm_bytes_polarity(&bytes, force_invert)
     }
 
@@ -160,27 +260,39 @@ impl GrayImage {
             .parse()
             .map_err(|_| "Invalid maxval")?;
 
-        let mut raw = vec![0.0f32; w * h];
-        if magic == "P5" {
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return Err(format!("Invalid PGM dimensions: {w}x{h}"));
+        }
+        let npix = w
+            .checked_mul(h)
+            .filter(|&n| n <= 64 * 1024 * 1024)
+            .ok_or("PGM dimensions exceed bounds")?;
+        if !maxval.is_finite() || maxval <= 0.0 || maxval > 65535.0 {
+            return Err(format!("Invalid PGM maxval: {maxval}"));
+        }
+
+        let mut raw = if magic == "P5" {
             // Skip single whitespace byte after maxval
             if idx < data.len() && data[idx].is_ascii_whitespace() {
                 idx += 1;
             }
-            if data.len() - idx < w * h {
-                return Err("Truncated P5 pixel data".into());
-            }
-            for i in 0..(w * h) {
-                raw[i] = data[idx + i] as f32 / maxval;
-            }
+            let end = idx.checked_add(npix).ok_or("PGM size overflow")?;
+            let pix = data.get(idx..end).ok_or("Truncated P5 pixel data")?;
+            pix.iter().map(|&b| b as f32 / maxval).collect()
         } else if magic == "P2" {
-            for i in 0..(w * h) {
+            let mut vbuf = vec![0.0f32; npix];
+            for item in &mut vbuf {
                 let tok = next_token(&mut idx).ok_or("Truncated P2 pixel data")?;
                 let v: f32 = tok.parse().map_err(|_| "Invalid P2 pixel")?;
-                raw[i] = v / maxval;
+                if !v.is_finite() {
+                    return Err("Non-finite P2 pixel".into());
+                }
+                *item = v / maxval;
             }
+            vbuf
         } else {
             return Err(format!("Unsupported PGM magic: {magic}"));
-        }
+        };
 
         // 1. Min-max contrast stretch [min..max] -> [0..1]
         let min_v = raw.iter().copied().fold(f32::INFINITY, f32::min);

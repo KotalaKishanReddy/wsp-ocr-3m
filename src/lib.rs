@@ -4,6 +4,7 @@ pub mod image_io;
 pub mod model;
 pub mod res_ctc_net;
 pub mod tensor;
+pub mod trn_ctc_net;
 pub mod weightspace;
 
 /// Number of printable ASCII classes: 0x20 (' ') through 0x7E ('~').

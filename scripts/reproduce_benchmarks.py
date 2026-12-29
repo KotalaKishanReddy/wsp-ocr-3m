@@ -122,7 +122,7 @@ def eval_batch(model, device, imgs_np, gts, use_beam=False, use_pol_tta=False):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", choices=["res4m", "res15m"], default="res15m")
+    ap.add_argument("--arch", choices=["res4m", "res15m", "trn8m"], default="res15m")
     ap.add_argument("--ckpt", required=True, help="Path to PyTorch .pt checkpoint")
     ap.add_argument("--beam", action="store_true", help="Enable CTC Prefix Beam Search + Polarity TTA")
     args = ap.parse_args()
@@ -132,6 +132,10 @@ def main():
         from train_rescrnn import WspResCrnnNet
         model = WspResCrnnNet()
         H, W, keep_aspect = 32, 160, False
+    elif args.arch == "trn8m":
+        from train_ternary_w158a8 import TernaryResCrnn8M
+        model = TernaryResCrnn8M()
+        H, W, keep_aspect = 48, 192, True
     else:
         from train_wsp_15m import WspResSeCrnn15M
         model = WspResSeCrnn15M()
@@ -139,7 +143,7 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device)
-    model.load_state_dict(torch.load(args.ckpt, map_location=device))
+    model.load_state_dict(torch.load(args.ckpt, map_location=device, weights_only=True))
     model.eval()
     print(f"Loaded {args.ckpt} ({sum(p.numel() for p in model.parameters()):,} params) on {device}")
 

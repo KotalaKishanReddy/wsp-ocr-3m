@@ -95,7 +95,7 @@ fn conv2d_linear(c: &Conv2d, input: &[f32], h: usize, w: usize) -> Vec<f32> {
     out
 }
 
-fn max_pool_2x1(input: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
+pub fn max_pool_2x1(input: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     let out_h = h / 2;
     let mut out = vec![0.0f32; c * out_h * w];
     for ch in 0..c {
@@ -142,6 +142,13 @@ impl ResCtcNet {
         }
         let mut tot_buf = [0u8; 8];
         r.read_exact(&mut tot_buf)?;
+        let declared = u64::from_le_bytes(tot_buf);
+        if declared != 4_043_135 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unexpected WSPRCTC1 param count: {declared}"),
+            ));
+        }
 
         let mut conv1 = Conv2d::new(1, 64, 5, 2);
         conv1.weight = read_f32_slice(&mut r, conv1.weight.len())?;
@@ -179,6 +186,7 @@ impl ResCtcNet {
     }
 
     pub fn forward_log_probs(&self, img_32x160: &[f32]) -> Vec<[f32; 63]> {
+        assert_eq!(img_32x160.len(), 32 * 160, "ResCtcNet expects 32x160 input");
         let x1 = max_pool_2x2(&self.conv1.forward_relu(img_32x160, 32, 160), 64, 32, 160);
         let x2 = max_pool_2x2(&self.res1.forward(&x1, 16, 80), 128, 16, 80);
         let x3 = max_pool_2x1(&self.res2.forward(&x2, 8, 40), 256, 8, 40);
@@ -238,7 +246,7 @@ impl ResCtcNet {
             let (best, _) = lp
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .max_by(|a, b| a.1.total_cmp(b.1))
                 .unwrap();
             if best != 0 && best != prev {
                 out.push(CTC_CHARS[best - 1] as char);
@@ -253,10 +261,17 @@ impl ResCtcNet {
         let inv: Vec<f32> = img_32x160.iter().map(|&v| -v).collect();
         let lp2 = self.forward_log_probs(&inv);
         let conf = |lps: &[[f32; 63]]| -> f32 {
-            lps.iter()
-                .map(|row| row.iter().copied().fold(f32::NEG_INFINITY, f32::max))
-                .sum::<f32>()
-                / lps.len() as f32
+            // Score non-blank peak log-probs so blank-dominated noisy crops do not win
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for row in lps {
+                let (best, &val) = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+                if best != 0 && val.is_finite() {
+                    sum += val;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 { f32::NEG_INFINITY } else { sum / cnt as f32 }
         };
         let chosen = if conf(&lp1) >= conf(&lp2) { &lp1 } else { &lp2 };
         ctc_beam_decode(chosen, beam_w)
@@ -277,7 +292,7 @@ pub fn ctc_beam_decode(log_probs: &[[f32; 63]], beam_w: usize) -> String {
 
     for lp in log_probs {
         let mut idx_vals: Vec<(usize, f32)> = lp.iter().copied().enumerate().collect();
-        idx_vals.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        idx_vals.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut top_c: Vec<usize> = idx_vals.iter().take(6).map(|x| x.0).collect();
         if !top_c.contains(&0) {
             top_c.push(0);
@@ -316,9 +331,7 @@ pub fn ctc_beam_decode(log_probs: &[[f32; 63]], beam_w: usize) -> String {
 
         let mut scored: Vec<(Vec<u8>, (f32, f32))> = new_beam.into_iter().collect();
         scored.sort_by(|a, b| {
-            logaddexp(b.1 .0, b.1 .1)
-                .partial_cmp(&logaddexp(a.1 .0, a.1 .1))
-                .unwrap()
+            logaddexp(b.1 .0, b.1 .1).total_cmp(&logaddexp(a.1 .0, a.1 .1))
         });
         scored.truncate(beam_w.max(1));
         beam = scored.into_iter().collect();
@@ -327,9 +340,7 @@ pub fn ctc_beam_decode(log_probs: &[[f32; 63]], beam_w: usize) -> String {
     let best = beam
         .into_iter()
         .max_by(|a, b| {
-            logaddexp(a.1 .0, a.1 .1)
-                .partial_cmp(&logaddexp(b.1 .0, b.1 .1))
-                .unwrap()
+            logaddexp(a.1 .0, a.1 .1).total_cmp(&logaddexp(b.1 .0, b.1 .1))
         })
         .map(|x| x.0)
         .unwrap_or_default();
@@ -355,7 +366,40 @@ mod tests {
 
     #[test]
     fn test_invalid_magic_returns_err() {
-        let res = ResCtcNet::load_weights("/nonexistent/file.wsp");
+        let dir = std::env::temp_dir().join(format!("wsp_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bad_path = dir.join("bad.wsp");
+        std::fs::write(&bad_path, b"BADMAGIC12345678").unwrap();
+        let res = ResCtcNet::load_weights(&bad_path);
+        let _ = std::fs::remove_file(&bad_path);
+        let _ = std::fs::remove_dir(&dir);
         assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_pgm_malformed_dimensions_rejected() {
+        use crate::image_io::GrayImage;
+        assert!(GrayImage::from_pgm_bytes(b"P5\n0 1\n255\n").is_err());
+        assert!(GrayImage::from_pgm_bytes(b"P5\n1 0\n255\n").is_err());
+        assert!(GrayImage::from_pgm_bytes(b"P5\n4294967296 4294967296\n255\n").is_err());
+        assert!(GrayImage::from_pgm_bytes(b"P5\n1000000 1000000\n255\n").is_err());
+        assert!(GrayImage::from_pgm_bytes_32xw_raw(b"P5\n0 1\n255\n", 160).is_err());
+    }
+
+    #[test]
+    fn test_f32_slice_roundtrip_and_nan_rejection() {
+        use crate::tensor::{read_f32_slice, write_f32_slice};
+        let mut buf = Vec::new();
+        let vals = [1.5f32, -2.25, 0.0, 42.0];
+        write_f32_slice(&mut buf, &vals).unwrap();
+        let mut cur = std::io::Cursor::new(&buf);
+        let got = read_f32_slice(&mut cur, 4).unwrap();
+        assert_eq!(got, vals);
+
+        let mut nan_buf = Vec::new();
+        write_f32_slice(&mut nan_buf, &[f32::NAN]).unwrap();
+        let mut nan_cur = std::io::Cursor::new(&nan_buf);
+        assert!(read_f32_slice(&mut nan_cur, 1).is_err());
     }
 }

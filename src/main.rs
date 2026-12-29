@@ -2,6 +2,7 @@ use ocr_weightspace::ctc_net::CtcNet;
 use ocr_weightspace::image_io::{normalize_glyph_32x32, segment_lines, GrayImage, LineToken};
 use ocr_weightspace::model::OcrNet;
 use ocr_weightspace::res_ctc_net::ResCtcNet;
+use ocr_weightspace::trn_ctc_net::TrnCtcNet;
 use ocr_weightspace::weightspace::{build_weightspace_ocr_net, write_manifest};
 use std::env;
 use std::fs;
@@ -126,13 +127,6 @@ fn main() {
                     DEFAULT_WEIGHTS
                 });
 
-            let img = match GrayImage::load(img_path) {
-                Ok(im) => im,
-                Err(e) => {
-                    eprintln!("Error loading image '{}': {}", img_path, e);
-                    std::process::exit(1);
-                }
-            };
             let magic = match read_magic(weights_path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -140,14 +134,40 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-
             match &magic {
+                b"WSPTRN01" => {
+                    let net = TrnCtcNet::load_weights(weights_path).unwrap_or_else(|e| {
+                        eprintln!("Failed to load WSPTRN01 weights: {}", e);
+                        std::process::exit(1);
+                    });
+                    let x = GrayImage::load_raw_48x192_aspect(img_path).unwrap_or_else(|e| {
+                        eprintln!("Error loading image '{}': {}", img_path, e);
+                        std::process::exit(1);
+                    });
+                    let word = if use_beam {
+                        net.predict_word_beam_poltta(&x, 6)
+                    } else {
+                        net.predict_word(&x)
+                    };
+                    println!("{word}");
+                }
                 b"WSPRCTC1" => {
                     let net = ResCtcNet::load_weights(weights_path).unwrap_or_else(|e| {
                         eprintln!("Failed to load WSPRCTC1 weights: {}", e);
                         std::process::exit(1);
                     });
-                    let x = image_to_32x160(&img, single_char);
+                    let x = if single_char {
+                        let img = GrayImage::load(img_path).unwrap_or_else(|e| {
+                            eprintln!("Error loading image '{}': {}", img_path, e);
+                            std::process::exit(1);
+                        });
+                        image_to_32x160(&img, true)
+                    } else {
+                        GrayImage::load_raw_32xw(img_path, 160).unwrap_or_else(|e| {
+                            eprintln!("Error loading image '{}': {}", img_path, e);
+                            std::process::exit(1);
+                        })
+                    };
                     let word = if use_beam {
                         net.predict_word_beam_poltta(&x, 6)
                     } else {
@@ -160,10 +180,17 @@ fn main() {
                         eprintln!("Failed to load WSPCTC01 weights: {}", e);
                         std::process::exit(1);
                     });
-                    let x = image_to_32x160(&img, single_char);
+                    let x = GrayImage::load_raw_32xw(img_path, 128).unwrap_or_else(|e| {
+                        eprintln!("Error loading image '{}': {}", img_path, e);
+                        std::process::exit(1);
+                    });
                     println!("{}", net.predict_word(&x));
                 }
                 b"WSPOCR01" => {
+                    let img = GrayImage::load(img_path).unwrap_or_else(|e| {
+                        eprintln!("Error loading image '{}': {}", img_path, e);
+                        std::process::exit(1);
+                    });
                     let net = load_or_build(weights_path);
                     if single_char {
                         let norm = normalize_glyph_32x32(&img.pixels, img.width, img.height);
@@ -438,27 +465,70 @@ fn decode_cca_viterbi(net: &OcrNet, img: &GrayImage) -> String {
     out
 }
 
+fn resolve_dataset_image(base_canon: &Path, fname: &str) -> Option<std::path::PathBuf> {
+    let rel = Path::new(fname);
+    if rel.is_absolute() {
+        return None;
+    }
+    for comp in rel.components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return None;
+        }
+    }
+    let joined = base_canon.join(rel);
+    let canon = fs::canonicalize(&joined).ok()?;
+    if canon.starts_with(base_canon) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn create_private_temp_dir(prefix: &str) -> std::io::Result<std::path::PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(&dir)?;
+    Ok(dir)
+}
+
 fn run_iiit5k_res(net: &ResCtcNet, dir: &str, limit: usize) {
-    let labels_path = Path::new(dir).join("labels.tsv");
+    let base_canon = fs::canonicalize(dir).unwrap_or_else(|e| {
+        eprintln!("Invalid dataset dir '{dir}': {e}");
+        std::process::exit(1);
+    });
+    let labels_path = base_canon.join("labels.tsv");
     let content = fs::read_to_string(&labels_path).expect("Failed to read labels.tsv");
     let entries: Vec<(String, String)> = content
         .lines()
         .take(limit)
         .filter_map(|line| {
-            let mut parts = line.splitn(2, '\t');
-            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+            let (a, b) = line.split_once('\t')?;
+            Some((a.to_string(), b.to_string()))
         })
         .collect();
 
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let chunk_size = (entries.len() + n_threads - 1) / n_threads;
+    let chunk_size = entries.len().div_ceil(n_threads);
+    let base_ref = &base_canon;
     let results: Vec<(usize, usize, usize, f64)> = std::thread::scope(|s| {
         let mut handles = Vec::new();
         for chunk in entries.chunks(chunk_size.max(1)) {
             handles.push(s.spawn(move || {
                 let (mut total, mut ci, mut cs, mut ned) = (0usize, 0usize, 0usize, 0.0f64);
                 for (fname, gt) in chunk {
-                    let Ok(img) = GrayImage::load_32x160_raw(Path::new(dir).join(fname)) else {
+                    let Some(img_path) = resolve_dataset_image(base_ref, fname) else {
+                        continue;
+                    };
+                    let Ok(img) = GrayImage::load_32x160_raw(&img_path) else {
                         continue;
                     };
                     let pred = net.predict_word(&img);
@@ -487,19 +557,24 @@ fn run_iiit5k_res(net: &ResCtcNet, dir: &str, limit: usize) {
 }
 
 fn run_iiit5k_ctc(net: &CtcNet, dir: &str, limit: usize) {
-    let labels_path = Path::new(dir).join("labels.tsv");
+    let base_canon = fs::canonicalize(dir).unwrap_or_else(|e| {
+        eprintln!("Invalid dataset dir '{dir}': {e}");
+        std::process::exit(1);
+    });
+    let labels_path = base_canon.join("labels.tsv");
     let content = fs::read_to_string(&labels_path).expect("Failed to read labels.tsv");
     let entries: Vec<(String, String)> = content
         .lines()
         .take(limit)
         .filter_map(|line| {
-            let mut parts = line.splitn(2, '\t');
-            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+            let (a, b) = line.split_once('\t')?;
+            Some((a.to_string(), b.to_string()))
         })
         .collect();
 
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let chunk_size = (entries.len() + n_threads - 1) / n_threads;
+    let chunk_size = entries.len().div_ceil(n_threads);
+    let base_ref = &base_canon;
     let results: Vec<(usize, usize, usize, f64, Vec<String>)> = std::thread::scope(|s| {
         let mut handles = Vec::new();
         for chunk in entries.chunks(chunk_size.max(1)) {
@@ -510,7 +585,10 @@ fn run_iiit5k_ctc(net: &CtcNet, dir: &str, limit: usize) {
                 let mut ned = 0.0f64;
                 let mut smps = Vec::new();
                 for (fname, gt) in chunk {
-                    let Ok(img) = GrayImage::load_32x128_raw(Path::new(dir).join(fname)) else {
+                    let Some(img_path) = resolve_dataset_image(base_ref, fname) else {
+                        continue;
+                    };
+                    let Ok(img) = GrayImage::load_32x128_raw(&img_path) else {
                         continue;
                     };
                     let pred = net.predict_word(&img);
@@ -545,21 +623,26 @@ fn run_iiit5k_ctc(net: &CtcNet, dir: &str, limit: usize) {
 }
 
 fn run_iiit5k(net: &OcrNet, dir: &str, limit: usize) {
-    let labels_path = Path::new(dir).join("labels.tsv");
+    let base_canon = fs::canonicalize(dir).unwrap_or_else(|e| {
+        eprintln!("Invalid dataset dir '{dir}': {e}");
+        std::process::exit(1);
+    });
+    let labels_path = base_canon.join("labels.tsv");
     let content = fs::read_to_string(&labels_path).expect("Failed to read labels.tsv");
     let entries: Vec<(String, String)> = content
         .lines()
         .take(limit)
         .filter_map(|line| {
-            let mut parts = line.splitn(2, '\t');
-            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+            let (a, b) = line.split_once('\t')?;
+            Some((a.to_string(), b.to_string()))
         })
         .collect();
 
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let chunk_size = (entries.len() + n_threads - 1) / n_threads;
+    let chunk_size = entries.len().div_ceil(n_threads);
+    let base_ref = &base_canon;
 
     let results: Vec<(usize, usize, usize, f64, Vec<String>)> = std::thread::scope(|s| {
         let mut handles = Vec::new();
@@ -572,7 +655,9 @@ fn run_iiit5k(net: &OcrNet, dir: &str, limit: usize) {
                 let mut samples = Vec::new();
 
                 for (fname, gt) in chunk {
-                    let img_path = Path::new(dir).join(fname);
+                    let Some(img_path) = resolve_dataset_image(base_ref, fname) else {
+                        continue;
+                    };
                     let Ok(img) = GrayImage::load(&img_path) else {
                         continue;
                     };
@@ -647,11 +732,15 @@ fn run_emnist_digits(net: &OcrNet, dir: &str, limit: usize) {
     let lbl_bytes = fs::read(Path::new(dir).join("emnist-digits-test-labels-idx1-ubyte"))
         .expect("Failed to read EMNIST labels");
 
+    if lbl_bytes.len() < 8 || img_bytes.len() < 16 {
+        eprintln!("Invalid or truncated EMNIST IDX files");
+        std::process::exit(1);
+    }
     let n_total = ((lbl_bytes.len() - 8).min((img_bytes.len() - 16) / 784)).min(limit);
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let chunk_size = (n_total + n_threads - 1) / n_threads;
+    let chunk_size = n_total.div_ceil(n_threads);
     let indices: Vec<usize> = (0..n_total).collect();
 
     let img_ref = &img_bytes;
@@ -727,15 +816,17 @@ fn run_emnist_digits(net: &OcrNet, dir: &str, limit: usize) {
 }
 
 fn run_eval_res(net: &ResCtcNet) {
-    let tmp_dir = "/tmp/wsp_ocr_eval";
-    let _ = fs::create_dir_all(tmp_dir);
-    let fonts = [
-        "/usr/share/fonts/TTF/FiraSans-SemiBoldItalic.ttf",
-        "/usr/share/fonts/TTF/JetBrainsMonoNL-Medium.ttf",
-        "/usr/share/fonts/adobe-source-code-pro/SourceCodePro-Bold.otf",
-        "/home/kotalakishanreddy/.fonts/zed-sans/zed-sans-bold.ttf",
-        "/usr/share/fonts/noto/NotoSerif-MediumItalic.ttf",
-    ];
+    let tmp_dir_path = create_private_temp_dir("wsp_ocr_eval_res").unwrap_or_else(|e| {
+        eprintln!("Failed to create private temp dir: {e}");
+        std::process::exit(1);
+    });
+    let tmp_dir = tmp_dir_path.to_string_lossy().into_owned();
+    let fonts = discover_fonts();
+    if fonts.is_empty() {
+        eprintln!("No TrueType/OpenType fonts found via fc-list; skipping font eval.");
+        let _ = fs::remove_dir_all(&tmp_dir_path);
+        return;
+    }
     let charset: Vec<char> = ('0'..='9').chain('A'..='Z').chain('a'..='z').collect();
     let (mut total, mut cor_ci, mut cor_cs) = (0usize, 0usize, 0usize);
     for font in &fonts {
@@ -766,11 +857,15 @@ fn run_eval_res(net: &ResCtcNet) {
         println!("Font {fname:<36} | CI: {fci}/{ft} ({:.1}%) | CS: {fcs}/{ft} ({:.1}%)", 100.0*fci as f64/ft.max(1) as f64, 100.0*fcs as f64/ft.max(1) as f64);
     }
     println!("OVERALL Multi-Font Printed (62 classes): CI {cor_ci}/{total} ({:.1}%) | CS {cor_cs}/{total} ({:.1}%)", 100.0*cor_ci as f64/total.max(1) as f64, 100.0*cor_cs as f64/total.max(1) as f64);
+    let _ = fs::remove_dir_all(&tmp_dir_path);
 }
 
 fn run_eval(net: &OcrNet) {
-    let tmp_dir = "/tmp/wsp_ocr_eval";
-    let _ = fs::create_dir_all(tmp_dir);
+    let tmp_dir_path = create_private_temp_dir("wsp_ocr_eval").unwrap_or_else(|e| {
+        eprintln!("Failed to create private temp dir: {e}");
+        std::process::exit(1);
+    });
+    let tmp_dir = tmp_dir_path.to_string_lossy().into_owned();
 
     let fonts = discover_fonts();
     if fonts.is_empty() {
@@ -880,4 +975,5 @@ fn run_eval(net: &OcrNet) {
             }
         }
     }
+    let _ = fs::remove_dir_all(&tmp_dir_path);
 }

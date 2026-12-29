@@ -43,6 +43,8 @@ impl Conv2d {
 
     /// Forward pass with fused ReLU activation.
     pub fn forward_relu(&self, input: &[f32], h: usize, w: usize) -> Vec<f32> {
+        assert_eq!(input.len(), self.in_c * h * w, "Conv2d input length mismatch");
+        assert!(h + 2 * self.pad + 1 >= self.k && w + 2 * self.pad + 1 >= self.k, "Conv2d input smaller than kernel");
         let out_h = h + 2 * self.pad - self.k + 1;
         let out_w = w + 2 * self.pad - self.k + 1;
         let mut out = vec![0.0f32; self.out_c * out_h * out_w];
@@ -54,20 +56,13 @@ impl Conv2d {
             let w_oc_base = oc * self.in_c * k2;
 
             // Initialize with bias
-            for i in 0..(out_h * out_w) {
-                out[out_base + i] = b;
-            }
+            out[out_base..out_base + out_h * out_w].fill(b);
 
             // Accumulate per input channel for cache locality
             for ic in 0..self.in_c {
                 let in_base = ic * h * w;
                 let w_ic_base = w_oc_base + ic * k2;
-
-                // Skip all-zero weight slices (common in sparse analytical layers)
                 let slice = &self.weight[w_ic_base..w_ic_base + k2];
-                if slice.iter().all(|&x| x == 0.0) {
-                    continue;
-                }
 
                 for oy in 0..out_h {
                     let iy0 = oy as isize - self.pad as isize;
@@ -180,10 +175,23 @@ impl Linear {
 }
 
 pub fn softmax(logits: &[f32]) -> Vec<f32> {
-    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut exps: Vec<f32> = logits.iter().map(|&x| (x - max_v).exp()).collect();
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let max_v = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_v.is_finite() {
+        return vec![0.0; logits.len()];
+    }
+    let mut exps: Vec<f32> = logits
+        .iter()
+        .map(|&x| if x.is_finite() { (x - max_v).exp() } else { 0.0 })
+        .collect();
     let sum: f32 = exps.iter().sum();
-    if sum > 0.0 {
+    if sum > 0.0 && sum.is_finite() {
         for v in &mut exps {
             *v /= sum;
         }
@@ -192,17 +200,40 @@ pub fn softmax(logits: &[f32]) -> Vec<f32> {
 }
 
 pub fn write_f32_slice<W: Write>(w: &mut W, data: &[f32]) -> std::io::Result<()> {
-    let bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-    w.write_all(bytes)
+    let mut buf = [0u8; 4096];
+    for chunk in data.chunks(buf.len() / 4) {
+        let mut n = 0;
+        for &v in chunk {
+            buf[n..n + 4].copy_from_slice(&v.to_le_bytes());
+            n += 4;
+        }
+        w.write_all(&buf[..n])?;
+    }
+    Ok(())
 }
 
 pub fn read_f32_slice<R: Read>(r: &mut R, len: usize) -> std::io::Result<Vec<f32>> {
-    let mut buf = vec![0u8; len * 4];
-    r.read_exact(&mut buf)?;
-    let mut out = vec![0.0f32; len];
-    for (i, chunk) in buf.chunks_exact(4).enumerate() {
-        out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let _total_bytes = len.checked_mul(4).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "tensor byte size overflow")
+    })?;
+    let mut out = Vec::with_capacity(len);
+    let mut buf = [0u8; 4096];
+    let mut rem = len;
+    while rem > 0 {
+        let take = rem.min(buf.len() / 4);
+        let nbytes = take * 4;
+        r.read_exact(&mut buf[..nbytes])?;
+        for chunk in buf[..nbytes].chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !v.is_finite() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "non-finite float in weights",
+                ));
+            }
+            out.push(v);
+        }
+        rem -= take;
     }
     Ok(out)
 }

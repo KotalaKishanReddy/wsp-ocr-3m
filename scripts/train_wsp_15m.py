@@ -12,8 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-sys.path.insert(0, "/tmp")
-from train_rescrnn_gpu import (
+sys.path.insert(0, os.path.dirname(__file__))
+from train_rescrnn import (
     CHARS, CHAR_TO_ID, NUM_CLASSES,
     IIIT_TEST_PQ, IIIT_TRAIN_PQ, IC13_TRAIN_PQ, SVT_TRAIN_PQ,
     CKPT_DIR, encode_text, ctc_greedy_decode, gabor_init_conv1
@@ -142,7 +142,10 @@ def load_pq(path: str, max_rows: int = 0, repeat: int = 1, seed: int = 42):
         if not enc or len(enc) > 30:
             continue
         b = r["image"]["bytes"] if isinstance(r["image"], dict) else r["image"]
-        arr = img_to_48x192(Image.open(io.BytesIO(b)))
+        try:
+            arr = img_to_48x192(Image.open(io.BytesIO(b)))
+        except Exception:
+            continue
         for _ in range(repeat):
             xs.append(arr)
             ys.append(enc)

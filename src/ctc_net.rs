@@ -121,6 +121,13 @@ impl CtcNet {
         }
         let mut tot_buf = [0u8; 8];
         r.read_exact(&mut tot_buf)?;
+        let declared = u64::from_le_bytes(tot_buf);
+        if declared != 2_300_607 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unexpected WSPCTC01 param count: {declared}"),
+            ));
+        }
 
         let mut load_conv = |in_c, out_c, k, pad| -> std::io::Result<Conv2d> {
             let mut c = Conv2d::new(in_c, out_c, k, pad);
@@ -165,6 +172,7 @@ impl CtcNet {
 
     /// Forward pass on a `32 x 128` grayscale image normalized in `[-1.0, 1.0]`.
     pub fn predict_word(&self, img_32x128: &[f32]) -> String {
+        assert_eq!(img_32x128.len(), 32 * 128, "CtcNet expects 32x128 input");
         let x1 = max_pool_2x2(&self.conv1.forward_relu(img_32x128, 32, 128), 64, 32, 128); // 64x16x64
         let x2 = max_pool_2x2(&self.conv2.forward_relu(&x1, 16, 64), 128, 16, 64); // 128x8x32
         let x3 = max_pool_2x1(&self.conv3.forward_relu(&x2, 8, 32), 256, 8, 32); // 256x4x32

@@ -23,6 +23,7 @@ A compact **`2.3M–4.04M` parameter OCR suite** with readable, pure-Rust `std` 
 | :--- | :--- | ---: | :--- | :--- |
 | **`WSP-ResCRNN-4M v3`** *(Default)* | `ocr_rescrnn_4m.wsp` | `4,043,135` | `FP32` (BN-fused) | Gabor-init ResNet (3 ResBlocks) + 2-BiGRU + CTC (`32×160 → 40` frames) |
 | **`WSP-CRNN-2.3M`** | `ocr_ctc_2m.wsp` | `2,300,607` | `FP32` (BN-fused) | Gabor-init 5-Conv + 2-BiGRU + CTC + Weight-Space SWA |
+| **`TernaryResCRNN-8M`** *(Packed 2-bit)* | `ocr_ternary_8m.wsp` | `8,763,465` | **2-bit Packed `{-1,0,+1}` (`2.27 MB`)** | W1.58A8 QAT + KD from `15M` teacher (**74.17%** IIIT5K, **78.42%** IC13, **80.27%** SVHN, **53.75%** IAM) |
 | **`TernaryCRNN-2.3M`** | `ocr_ternary_2m.wsp` | `2,293,376` | `{-1, 0, +1}` in `FP32` | BitNet b1.58 STE + KD (`99.7%` ternary values) |
 | **`WSP-OCR-4M`** *(Experiment)* | `ocr_wsp_3m.wsp` | `3,996,383` | `FP32` (Analytical) | 0-training analytical Gabor/LoG + 3-Bank Gram-LDA (`15.43%` IIIT5K) |
 
@@ -38,7 +39,8 @@ cargo build --release
 ./target/release/ocr-weightspace predict path/to/word.png
 ./target/release/ocr-weightspace predict path/to/word.png --beam
 
-# Select any model explicitly (auto-detects WSPRCTC1 / WSPCTC01 / WSPOCR01)
+# Select any model explicitly (auto-detects WSPTRN01 / WSPRCTC1 / WSPCTC01 / WSPOCR01)
+./target/release/ocr-weightspace predict path/to/word.png --weights ocr_ternary_8m.wsp --beam
 ./target/release/ocr-weightspace predict path/to/word.png --weights ocr_ctc_2m.wsp
 ./target/release/ocr-weightspace predict path/to/word.png --weights ocr_ternary_2m.wsp
 ./target/release/ocr-weightspace predict path/to/char.png --char --weights ocr_wsp_3m.wsp
@@ -51,6 +53,7 @@ cargo build --release
 All evaluation and training code is in [`scripts/`](scripts/):
 - [`scripts/reproduce_benchmarks.py`](scripts/reproduce_benchmarks.py) — downloads official HuggingFace test splits and reproduces the benchmark table.
 - [`scripts/train_rescrnn.py`](scripts/train_rescrnn.py) — `WSP-ResCRNN-4M` training + Gabor initialization + Weight-Space SWA.
+- [`scripts/train_ternary_w158a8.py`](scripts/train_ternary_w158a8.py) — `TernaryResCRNN-8M` (`W1.58A8` QAT + KD from `15M` teacher, exports 2-bit packed `WSPTRN01`).
 - [`scripts/train_wsp_15m.py`](scripts/train_wsp_15m.py) — `WSP-ResSECRNN-15M` (`48×192`, Weight-Space Net2WiderNet transfer from `4M`) experimental script.
 
 ```bash

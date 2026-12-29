@@ -608,7 +608,7 @@ pub fn write_manifest<P: AsRef<Path>>(net: &OcrNet, path: P) -> std::io::Result<
     writeln!(w, "  Conv1 (1->64, 5x5):     {} params | 32 Gabor + 8 LoG + 16 Junction/Corner + 8 Sobel-Scharr", net.conv1.param_count())?;
     writeln!(w, "  Conv2 (64->128, 3x3):   {} params | 32 Collinear-Thinning + 32 Curve/Arc + 32 Topological-Motifs + 32 Shift-Tolerance", net.conv2.param_count())?;
     writeln!(w, "  Conv3 (128->256, 3x3):  {} params | 64 Regional-Parts + 64 Curvature-Pairs + 64 Negative-Space + 64 Multi-Scale", net.conv3.param_count())?;
-    writeln!(w, "  FC4   (16384->160):     {} params | 95 Whitened Analytical Prototypes + 65 Zone/Confusion Discriminators", net.fc4.param_count())?;
-    writeln!(w, "  FC5   (160->95):        {} params | Prototype Readout + Confusion-Pair Margin Matrix", net.fc5.param_count())?;
+    writeln!(w, "  FC4   (16384->220):     {} params | 3-Bank Gram-LDA (Bank A 95 + Bank B 62 + Bank C 62)", net.fc4.param_count())?;
+    writeln!(w, "  FC5   (220->95):        {} params | Calibrated 3-Bank Readout + Symbol Log-Priors", net.fc5.param_count())?;
     Ok(())
 }
